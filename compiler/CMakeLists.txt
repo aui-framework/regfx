@@ -13,7 +13,7 @@ target_include_directories(rgshaderlib PUBLIC
         "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
 target_include_directories(rgshaderlib PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(rgshaderlib PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../internal")
-# Installed by unideps (unideps.toml); one CMake package per library.
+# Installed by aui.boot (cmake/dependencies.cmake); one CMake package per library.
 find_package(SPIRV-Tools-opt CONFIG REQUIRED)
 find_package(spirv_cross_glsl CONFIG REQUIRED)
 find_package(spirv_cross_hlsl CONFIG REQUIRED)

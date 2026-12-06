@@ -75,7 +75,7 @@ endif ()
 
 # --- package: the installed config, without building regfx ------------------------------------
 
-foreach (_case IN ITEMS unideps existing installed)
+foreach (_case IN ITEMS alias existing installed)
     regfx_add_test(regfx_vulkan_package_${_case} package
             COMMAND "${CMAKE_COMMAND}"
             -S "${REGFX_TESTS_DIR}/package/vulkan"

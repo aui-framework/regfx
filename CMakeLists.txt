@@ -38,10 +38,8 @@ if (PROJECT_IS_TOP_LEVEL)
     set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 endif ()
 
-# Bundled FreeType and HarfBuzz are installed packages (unideps.toml): HarfBuzz links the
-# bundled FreeType, and is built without it when FreeType is external.
-include(cmake/unideps.cmake)
-unideps_setup()
+# Dependencies are imported by aui.boot (cmake/dependencies.cmake).
+include(cmake/dependencies.cmake)
 
 add_library(regfx)
 add_library(regfx::regfx ALIAS regfx)
@@ -198,7 +196,7 @@ endif ()
 
 target_include_directories(regfx PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party/headeronly")
 
-# Unicode algorithms without ICU (see unideps.toml): SheenBidi (UAX #9, UAX #24) and
+# Unicode algorithms without ICU (see cmake/dependencies.cmake): SheenBidi (UAX #9, UAX #24) and
 # libunibreak (UAX #14, UAX #29, compiled here as a small static C library).
 add_library(regfx_unibreak STATIC
         "${libunibreak_ROOT}/src/unibreakbase.c"

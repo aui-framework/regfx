@@ -36,7 +36,7 @@ if(@REGFX_EXTERNAL_HARFBUZZ@ AND NOT TARGET external::harfbuzz)
 endif()
 if(@REGFX_GPU_VULKAN@)
     if(NOT TARGET Vulkan::Headers AND NOT APPLE)
-        # An outer UniDeps manifest can replace our installed Vulkan-Headers
+        # An outer project can replace our installed Vulkan-Headers
         # package with a header_only dependency, which has no Config.cmake.
         if(TARGET vulkanheaders::vulkanheaders)
             add_library(Vulkan::Headers INTERFACE IMPORTED)

@@ -1,0 +1,10 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+new file mode 100644
+index 0000000..a48c127
+--- /dev/null
++++ b/CMakeLists.txt
+@@ -0,0 +1,4 @@
++cmake_minimum_required(VERSION 3.20)
++project(libunibreak LANGUAGES C)
++# regfx: libunibreak has no CMake project; regfx compiles the sources itself.
++set(libunibreak_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" CACHE INTERNAL "" FORCE)

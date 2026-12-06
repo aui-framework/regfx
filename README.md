@@ -332,9 +332,9 @@ frame. CPU math is covered by `regfx_video_math_test`.
 
 ## Building
 
-Dependencies are managed by [UniDeps](https://github.com/Nelonn/unideps) (`unideps.toml`):
-install the `unideps` CLI and have `git`, `cmake` (3.25+) and `ninja` on `PATH`. CMake configure
-fetches and builds everything else. A C++20 compiler is required.
+Dependencies are managed by [aui.boot](https://github.com/aui-framework/aui) (vendored as
+`cmake/aui.boot.cmake`, imports in `cmake/dependencies.cmake`): have `git` and `cmake` (3.25+) on
+`PATH`. CMake configure fetches and builds everything else into `~/.aui`. A C++20 compiler is required.
 
 The library itself needs nothing more. The shader compiler (`-DREGFX_COMPILER=ON`) needs
 DirectXShaderCompiler:
