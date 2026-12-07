@@ -177,7 +177,8 @@ if (REGFX_GPU_METAL)
             "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/regfx/metal-cpp>")
 endif ()
 if (REGFX_GPU_METAL OR (APPLE AND REGFX_GPU_VULKAN))
-    target_link_libraries(regfx PRIVATE "-framework Metal")
+    # metal-cpp calls into Foundation and the Objective-C runtime directly
+    target_link_libraries(regfx PRIVATE "-framework Metal" "-framework Foundation" objc)
 endif ()
 if (REGFX_GPU_VULKAN)
     if (APPLE) # Using MoltenVK from LunarG Vulkan SDK
