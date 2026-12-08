@@ -112,6 +112,7 @@ struct FxContext {
   PixelFormat format = PixelFormat::R8G8B8A8Unorm; // intermediate format
   bool flip_offscreen = false;                     // OpenGL: offscreen rows are bottom-up
   bool dither = true;                              // SurfaceProps::dither
+  bool linear = false;                             // the working space is linear
   Matrix2D ctm;                                    // maps filter parameters to device space
   FRect limit;                                     // nothing outside matters
 };

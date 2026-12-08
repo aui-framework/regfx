@@ -134,6 +134,30 @@ if (REGFX_GPU_OPENGL AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND NOT ANDROID)
         target_link_libraries(regfx_inventory_batching PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
         target_compile_definitions(regfx_inventory_batching PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
         regfx_add_test(regfx_inventory_batching gpu COMMAND regfx_inventory_batching)
+
+        # The skill slots of a game HUD, call for call as recorded, that should be a handful of draws.
+        regfx_add_test_executable(regfx_hud_slots_batching gpu/hud_slots_batching.cpp)
+        target_include_directories(regfx_hud_slots_batching PRIVATE "${REGFX_TEST_EGL_INCLUDE_DIR}")
+        target_link_libraries(regfx_hud_slots_batching PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
+        target_compile_definitions(regfx_hud_slots_batching PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
+        regfx_add_test(regfx_hud_slots_batching gpu COMMAND regfx_hud_slots_batching)
+
+        # ImageFilter::Runtime with fragment stages of the test, compiled here with rgshader.
+        if (REGFX_COMPILER AND NOT CMAKE_CROSSCOMPILING AND "gl" IN_LIST REGFX_SHADER_TARGETS AND "gles" IN_LIST REGFX_SHADER_TARGETS)
+            set(_regfx_runtime_filter_shaders)
+            foreach (_shader IN ITEMS runtime_tint runtime_shift runtime_fill runtime_mask runtime_bad)
+                regfx_compile_prebuilt_shader(_regfx_runtime_filter_shaders "${CMAKE_BINARY_DIR}/test_shaders"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/gpu/shaders/${_shader}.frag.hlsl" COMPILE_FLAGS -I "${PROJECT_SOURCE_DIR}/include")
+            endforeach ()
+            add_custom_target(regfx_runtime_filter_shaders DEPENDS ${_regfx_runtime_filter_shaders})
+            regfx_add_test_executable(regfx_runtime_filter gpu/runtime_filter.cpp)
+            add_dependencies(regfx_runtime_filter regfx_runtime_filter_shaders)
+            target_include_directories(regfx_runtime_filter PRIVATE "${REGFX_TEST_EGL_INCLUDE_DIR}")
+            target_link_libraries(regfx_runtime_filter PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
+            target_compile_definitions(regfx_runtime_filter PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}"
+                    REGFX_TEST_SHADER_DIR="${CMAKE_BINARY_DIR}/test_shaders")
+            regfx_add_test(regfx_runtime_filter gpu COMMAND regfx_runtime_filter)
+        endif ()
     endif ()
 endif ()
 

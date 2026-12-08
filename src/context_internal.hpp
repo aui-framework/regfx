@@ -215,6 +215,7 @@ public:
   Arc<Program> fx_blur;
   Arc<Program> fx_morph;
   Arc<Program> fx_effect;
+  std::vector<uint8_t> fx_runtime_vert; // the resource, for createFilterProgram; empty: none
   Arc<Program> path;    // optional: without it Canvas::drawPath draws nothing
   Arc<Program> path_ds; // dual-source variant, only when the device supports it
   PathStore path_store;
@@ -268,6 +269,7 @@ public:
 
   auto createRenderProgram(Resources resources, ErrorCallback error_callback, std::string_view vert_name, std::string_view frag_name, std::string_view label) -> Arc<Program>;
   auto createComputeProgram(Resources resources, ErrorCallback error_callback, std::string_view compute_name, std::string_view label) -> Arc<Program>;
+  auto createFilterProgram(Resources resources, ErrorCallback error_callback, std::string_view frag_name) -> Arc<FilterProgram>;
   auto createObjects(Resources resources, ErrorCallback error_callback) -> bool;
   auto createTexture(TextureDesc desc, ByteView pixels) -> Arc<Texture>;
   void uploadTexture(Texture* texture, ByteView pixels);

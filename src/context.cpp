@@ -7,6 +7,7 @@
 #include "image_internal.hpp"
 #include "clip_mask_cache.hpp"
 #include "context_internal.hpp"
+#include "effects_internal.hpp"
 #include <ftmgr_internal.hpp>
 #include "color_math.hpp"
 #include "svg_paths.hpp"
@@ -512,8 +513,9 @@ struct LoadedStage {
 /// Empty when the resource is missing or malformed, or has nothing for the backend.
 /// A resource that is there and cannot be used is reported; one that is missing is not (some
 /// programs are optional).
-static auto loadStage(Resources resources, const ErrorCallback& error_callback, BackendType backend_type, std::string_view res_name,
-                      shader::ShaderStage expected) -> LoadedStage {
+/// loadStage from the bytes of the resource.
+static auto parseStage(std::vector<uint8_t> data, const ErrorCallback& error_callback, BackendType backend_type, std::string_view res_name,
+                       shader::ShaderStage expected) -> LoadedStage {
   const auto fail = [&](std::string_view why) {
     if (error_callback.proc) {
       std::string message = "regfx: shader resource '";
@@ -524,7 +526,7 @@ static auto loadStage(Resources resources, const ErrorCallback& error_callback, 
     }
   };
   LoadedStage loaded;
-  loaded.data = getShaderResource(resources, backend_type, res_name);
+  loaded.data = std::move(data);
   if (loaded.data.empty()) return loaded;
   std::optional<shader::Bundle> bundle = shader::readBundle(loaded.data);
   if (!bundle) {
@@ -543,6 +545,11 @@ static auto loadStage(Resources resources, const ErrorCallback& error_callback, 
   }
   loaded.stage = std::move(*stage);
   return loaded;
+}
+
+static auto loadStage(Resources resources, const ErrorCallback& error_callback, BackendType backend_type, std::string_view res_name,
+                      shader::ShaderStage expected) -> LoadedStage {
+  return parseStage(getShaderResource(resources, backend_type, res_name), error_callback, backend_type, res_name, expected);
 }
 
 using StageBindings = StaticVector<Binding, 16>;
@@ -569,9 +576,8 @@ static auto appendStageBindings(StageBindings& bindings, const shader::Stage& st
          append(stage.storage_buffers, BindingType::StorageBuffer);
 }
 
-auto ContextPrivate::createRenderProgram(Resources resources, ErrorCallback error_callback, std::string_view vert_name, std::string_view frag_name, std::string_view label) -> Arc<Program> {
-  const LoadedStage vertex = loadStage(resources, error_callback, device->getBackendType(), vert_name, shader::ShaderStage::Vertex);
-  const LoadedStage fragment = loadStage(resources, error_callback, device->getBackendType(), frag_name, shader::ShaderStage::Fragment);
+static auto buildRenderProgram(Device* device, const ErrorCallback& error_callback, const LoadedStage& vertex, const LoadedStage& fragment,
+                               std::string_view label) -> Arc<Program> {
   if (!vertex || !fragment) return nullptr;
 
   // In the order of shader::InputFormat.
@@ -610,6 +616,56 @@ auto ContextPrivate::createRenderProgram(Resources resources, ErrorCallback erro
   return device->createRenderProgram(desc, error_callback);
 }
 
+auto ContextPrivate::createRenderProgram(Resources resources, ErrorCallback error_callback, std::string_view vert_name, std::string_view frag_name, std::string_view label) -> Arc<Program> {
+  const LoadedStage vertex = loadStage(resources, error_callback, device->getBackendType(), vert_name, shader::ShaderStage::Vertex);
+  const LoadedStage fragment = loadStage(resources, error_callback, device->getBackendType(), frag_name, shader::ShaderStage::Fragment);
+  return buildRenderProgram(device, error_callback, vertex, fragment, label);
+}
+
+auto ContextPrivate::createFilterProgram(Resources resources, ErrorCallback error_callback, std::string_view frag_name) -> Arc<FilterProgram> {
+  if (fx_runtime_vert.empty()) return nullptr;
+  const BackendType backend = device->getBackendType();
+  const LoadedStage fragment = loadStage(resources, error_callback, backend, frag_name, shader::ShaderStage::Fragment);
+  if (!fragment) return nullptr;
+  const auto fail = [&](std::string_view why) -> Arc<FilterProgram> {
+    if (error_callback.proc) {
+      std::string message = "regfx: filter shader '";
+      message += frag_name;
+      message += "' ";
+      message += why;
+      error_callback.proc(error_callback.context, message);
+    }
+    return nullptr;
+  };
+
+  // What include/regfx/shaders/filter.hlsl declares, and nothing else.
+  uint32_t uniform_size = 0;
+  for (const shader::Resource& u : fragment->uniforms) {
+    if (u.binding != fx::Fragment_UBO || u.size < sizeof(fx::RuntimeUBO)) {
+      return fail("has a constant buffer that is not the FragmentUBO of regfx/shaders/filter.hlsl");
+    }
+    uniform_size = u.size - static_cast<uint32_t>(sizeof(fx::RuntimeUBO));
+  }
+  if (fragment->uniforms.size() > 1) return fail("has more than one constant buffer");
+  uint32_t input_mask = 0;
+  for (const shader::Resource& t : fragment->textures) {
+    if (t.binding < fx::s_input0 || t.binding >= fx::s_input0 + fx::RUNTIME_INPUTS) {
+      return fail("has a texture that is not one of the inputs of regfx/shaders/filter.hlsl");
+    }
+    input_mask |= 1u << (t.binding - fx::s_input0);
+  }
+  if (!fragment->storage_buffers.empty()) return fail("has storage buffers");
+
+  const LoadedStage vertex = parseStage(fx_runtime_vert, error_callback, backend, "fx_runtime.vert.rgsh", shader::ShaderStage::Vertex);
+  Arc<Program> program = buildRenderProgram(device, error_callback, vertex, fragment, frag_name);
+  if (!program) return nullptr;
+  auto* p = new FilterProgramPrivate();
+  p->program = std::move(program);
+  p->uniform_size = uniform_size;
+  p->input_mask = input_mask;
+  return std::make_shared<FilterProgram>(p);
+}
+
 auto ContextPrivate::createComputeProgram(Resources resources, ErrorCallback error_callback, std::string_view compute_name, std::string_view label) -> Arc<Program> {
   const LoadedStage compute = loadStage(resources, error_callback, device->getBackendType(), compute_name, shader::ShaderStage::Compute);
   if (!compute) return nullptr;
@@ -644,6 +700,8 @@ auto ContextPrivate::createObjects(Resources resources, ErrorCallback error_call
   fx_blur = createRenderProgram(resources, error_callback, "fx.vert.rgsh", "fx_blur.frag.rgsh", "fx_blur");
   fx_morph = createRenderProgram(resources, error_callback, "fx.vert.rgsh", "fx_morph.frag.rgsh", "fx_morph");
   fx_effect = createRenderProgram(resources, error_callback, "fx.vert.rgsh", "fx_effect.frag.rgsh", "fx_effect");
+  // Only for createFilterProgram; optional so that resource bundles made before it keep working.
+  fx_runtime_vert = getShaderResource(resources, device->getBackendType(), "fx_runtime.vert.rgsh");
   // Optional so that resource bundles made before the path rasterizer keep working.
   path = createRenderProgram(resources, error_callback, "path.vert.rgsh", "path.frag.rgsh", "path");
   if (path && device->getFeatures().dual_source_blending) {
@@ -1355,6 +1413,10 @@ auto Context::getPrivate() const -> ContextPrivate* {
 
 auto Context::createRenderProgram(Resources resources, ErrorCallback error_callback, std::string_view vert_name, std::string_view frag_name, std::string_view label) -> Arc<Program> {
   return pimpl->createRenderProgram(resources, error_callback, vert_name, frag_name, label);
+}
+
+auto Context::createFilterProgram(Resources resources, ErrorCallback error_callback, std::string_view frag_name) -> Arc<FilterProgram> {
+  return pimpl->createFilterProgram(resources, error_callback, frag_name);
 }
 
 auto Context::createComputeProgram(Resources resources, ErrorCallback error_callback, std::string_view compute_name, std::string_view label) -> Arc<Program> {

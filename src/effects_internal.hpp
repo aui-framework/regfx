@@ -1,5 +1,6 @@
 #pragma once
 
+#include <regfx/backend.hpp>
 #include <regfx/effects.hpp>
 #include <shaders.hpp>
 #include <vector>
@@ -51,6 +52,14 @@ enum class ImageFilterKind : uint8_t {
   Compose,
   Merge,
   Blend,
+  Runtime,
+};
+
+class FilterProgramPrivate {
+public:
+  Arc<Program> program;
+  uint32_t uniform_size = 0; // of the parameters, after fx::RuntimeUBO
+  uint32_t input_mask = 0;   // bit i: the shader samples input i
 };
 
 class ImageFilterPrivate {
@@ -65,6 +74,7 @@ public:
   bool dilate = true;
   BlendMode mode = BlendMode::SrcOver;
   Arc<ColorFilter> color_filter;
+  RuntimeFilter runtime;
 
   auto input(size_t i) const -> const ImageFilter* {
     return i < inputs.size() ? inputs[i].get() : nullptr;

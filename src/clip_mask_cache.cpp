@@ -66,6 +66,50 @@ static auto roundedBoxCoverage(vec2 p, vec2 b, float rtl, float rtr, float rbl, 
   return roundedBoxCoverageFromQ(q, r, pixel_size);
 }
 
+/// The texels of a fold mask: the coverage of a device pixel (`pixel_size`) centred on each
+/// texel, `density` texels to a pixel, the box in the middle. Nearly all of them are wholly
+/// inside or wholly outside, which a compare or two tells; the coverage is worked out only
+/// along the edge. The same bytes as roundedBoxCoverage() of every texel.
+static void fillFoldMask(uint8_t* pixels, int w, int h, int density, vec2 box_half, const Rounding& rounding, vec2 pixel_size) {
+  const vec2 texel_size = {pixel_size.x / static_cast<float>(density), pixel_size.y / static_cast<float>(density)};
+  // How far from the edge a pixel centre is when the edge no longer crosses the pixel (half
+  // the span of edgeCoverage, at most half the diagonal), and a little more.
+  const float reach = 0.505f * std::sqrt(pixel_size.x * pixel_size.x + pixel_size.y * pixel_size.y);
+  for (int y = 0; y < h; ++y) {
+    const float py = (static_cast<float>(y - h / 2) + 0.5f) * texel_size.y;
+    uint8_t* row = pixels + static_cast<size_t>(y) * static_cast<size_t>(w);
+    for (int x = 0; x < w; ++x) {
+      const float px = (static_cast<float>(x - w / 2) + 0.5f) * texel_size.x;
+      const float r = selectRoundedBoxRadius({px, py}, rounding.tl, rounding.tr, rounding.bl, rounding.br);
+      const float qx = std::abs(px) - box_half.x + r, qy = std::abs(py) - box_half.y + r;
+      if (qx <= 0.0f || qy <= 0.0f) {
+        // Beside a straight edge: the distance is to the nearer of the two.
+        const float d = std::max(qx, qy) - r;
+        if (d <= -reach) {
+          row[x] = 255;
+          continue;
+        }
+        if (d >= reach) {
+          row[x] = 0;
+          continue;
+        }
+      } else {
+        const float from_centre = qx * qx + qy * qy, in = r - reach, out = r + reach;
+        if (in > 0.0f && from_centre <= in * in) {
+          row[x] = 255;
+          continue;
+        }
+        if (from_centre >= out * out) {
+          row[x] = 0;
+          continue;
+        }
+      }
+      const float cov = roundedBoxCoverage({px, py}, box_half, rounding.tl, rounding.tr, rounding.bl, rounding.br, pixel_size);
+      row[x] = static_cast<uint8_t>(cov * 255.0f + 0.5f);
+    }
+  }
+}
+
 auto ClipMaskCache::acquireTexture(ContextPrivate* context, int w, int h, bool render_target) -> Arc<Texture> {
   TexturePool::Request request;
   request.size = {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
@@ -173,17 +217,7 @@ auto ClipMaskCache::getOrCreateFoldMask(ContextPrivate* context, const Rounding&
   if (!entry.mask.texture) return nullptr;
 
   std::vector<uint8_t> pixels(static_cast<size_t>(w) * static_cast<size_t>(h));
-  const vec2 pixel_size = {1.0f / scale_x, 1.0f / scale_y};
-  const vec2 texel_size = {pixel_size.x / static_cast<float>(density), pixel_size.y / static_cast<float>(density)};
-  for (int y = 0; y < h; ++y) {
-    const float py = (static_cast<float>(y - h / 2) + 0.5f) * texel_size.y;
-    uint8_t* row = &pixels[static_cast<size_t>(y) * static_cast<size_t>(w)];
-    for (int x = 0; x < w; ++x) {
-      const float px = (static_cast<float>(x - w / 2) + 0.5f) * texel_size.x;
-      const float cov = roundedBoxCoverage({px, py}, entry.mask.box_half, rounding.tl, rounding.tr, rounding.bl, rounding.br, pixel_size);
-      row[x] = static_cast<uint8_t>(cov * 255.0f + 0.5f);
-    }
-  }
+  fillFoldMask(pixels.data(), w, h, density, entry.mask.box_half, rounding, {1.0f / scale_x, 1.0f / scale_y});
   context->uploadTexture(entry.mask.texture.get(), ByteView(pixels.data(), pixels.size()));
 
   last_fold = fold_entries.size();

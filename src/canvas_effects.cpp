@@ -7,6 +7,8 @@
 
 #include "canvas_internal.hpp"
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <cmath>
 
 namespace regfx::fx {
@@ -129,6 +131,32 @@ auto deviceSigma(const Matrix2D& m, float sx, float sy) -> Point {
   return {std::max(sx, sy) * k, std::max(sx, sy) * k};
 }
 
+/// Device-space half extents of a local radius.
+auto deviceRadius(const Matrix2D& m, Point r) -> Point {
+  const Point x = m.mapVector({r.x, 0.0f});
+  const Point y = m.mapVector({0.0f, r.y});
+  return {std::ceil(std::abs(x.x) + std::abs(y.x)), std::ceil(std::abs(x.y) + std::abs(y.y))};
+}
+
+/// The device corners of a runtime filter's region: min, (max.x, min.y), (min.x, max.y), max.
+auto regionCorners(const RuntimeFilter::Region& region, const Matrix2D& m) -> std::array<Point, 4> {
+  return {m.mapPoint(region.min), m.mapPoint({region.max.x, region.min.y}), m.mapPoint({region.min.x, region.max.y}), m.mapPoint(region.max)};
+}
+
+auto pointsBounds(const std::array<Point, 4>& p) -> FRect {
+  FRect r {p[0].x, p[0].y, p[0].x, p[0].y};
+  for (const Point& q : p) r = {std::min(r.l, q.x), std::min(r.t, q.y), std::max(r.r, q.x), std::max(r.b, q.y)};
+  return r;
+}
+
+/// Where a runtime filter's shader may draw, given where its inputs are.
+auto runtimeReach(const RuntimeFilter& rf, const Matrix2D& ctm, const FRect& inputs, const FRect& limit) -> FRect {
+  const Point rad = deviceRadius(ctm, rf.read_radius);
+  FRect r = rf.transparent_stays_transparent ? inputs.outset(rad.x, rad.y) : limit;
+  if (rf.region) r = r.intersect(pointsBounds(regionCorners(*rf.region, ctm)));
+  return r.intersect(limit);
+}
+
 } // namespace
 
 auto filterOutputBounds(const ImageFilter* filter, const FRect& src, const Matrix2D& ctm, const FRect& limit) -> FRect {
@@ -180,6 +208,14 @@ auto filterOutputBounds(const ImageFilter* filter, const FRect& src, const Matri
     case ImageFilterKind::Blend:
       r = in(0).join(in(1));
       break;
+    case ImageFilterKind::Runtime: {
+      FRect inputs;
+      for (size_t i = 0; i < f.inputs.size(); i++) inputs = inputs.join(in(i));
+      const RuntimeFilter& rf = f.runtime;
+      r = runtimeReach(rf, ctm, inputs, limit);
+      if (rf.region && rf.outside == RuntimeFilter::Outside::Input) r = in(0).join(r);
+      break;
+    }
   }
   return r.intersect(limit);
 }
@@ -218,6 +254,12 @@ auto filterInputOutset(const ImageFilter* filter, const Matrix2D& ctm) -> Point 
       const Point a = filterInputOutset(f.input(0), ctm);
       const Point b = filterInputOutset(f.input(1), ctm);
       acc = {a.x + b.x, a.y + b.y};
+      break;
+    }
+    case ImageFilterKind::Runtime: {
+      const Point rad = deviceRadius(ctm, f.runtime.read_radius);
+      acc.x += rad.x;
+      acc.y += rad.y;
       break;
     }
     default: break;
@@ -583,6 +625,112 @@ auto colorFilterImage(FxContext& ctx, const FxImage& in, const ColorFilter& cf) 
   return cur;
 }
 
+/// One pass of a runtime filter's shader into `target`, over `area` (device): the region's
+/// parallelogram when it has one.
+void runtimePass(FxContext& ctx, const FxImage& target, const FRect& area, LoadOp load, const RuntimeFilter& rf,
+                 const FxImage* inputs, size_t count) {
+  const FilterProgramPrivate& prog = *rf.program->getPrivate();
+  const TargetMap map(*target.texture, ctx.flip_offscreen);
+  const auto texels = [&](const FRect& r) {
+    return std::array<float, 4> {(r.l - target.ox) * target.sx, (r.t - target.oy) * target.sy, (r.r - target.ox) * target.sx,
+                                 (r.b - target.oy) * target.sy};
+  };
+  const auto [x0, y0, x1, y1] = texels(area.intersect(target.content));
+  const Scissor sc = map.scissor(x0, y0, x1, y1);
+  if (sc.width == 0 || sc.height == 0) return;
+
+  RenderPassDesc rp;
+  rp.color_attachment.texture = target.texture;
+  rp.color_attachment.load_op = load;
+  rp.color_attachment.clear_color = Color {0, 0, 0, 0};
+  if (load == LoadOp::Clear) {
+    const auto [cx0, cy0, cx1, cy1] = texels(target.content);
+    rp.render_area = map.clearArea(cx0, cy0, cx1, cy1);
+  } else {
+    rp.render_area = sc;
+  }
+  RenderPassEncoder* pass = ctx.cmd->beginRenderPass(rp);
+  if (!pass) return;
+  pass->setPipeline(ctx.context->getPipelineCache().getPipeline(RenderPipelineDesc {
+      .program = prog.program,
+      .color_desc = blendModeToColorDesc(BlendMode::Src, target.texture->getDesc().pixel_format),
+      .primitive_mode = PrimitiveMode::Triangle,
+  }));
+  pass->setViewport(map.viewport());
+  pass->setScissor(sc);
+
+  fx::RuntimeVertexUBO vubo;
+  vubo.u_clip = map.rtMatrix(target.ox, target.oy);
+  if (rf.region) {
+    const std::array<Point, 4> c = regionCorners(*rf.region, ctx.ctm);
+    vubo.u_axes = {c[1].x - c[0].x, c[1].y - c[0].y, c[2].x - c[0].x, c[2].y - c[0].y};
+    vubo.u_origin = {c[0].x, c[0].y, 0.0f, 0.0f};
+  } else {
+    vubo.u_axes = {area.width(), 0.0f, 0.0f, area.height()};
+    vubo.u_origin = {area.l, area.t, 0.0f, 0.0f};
+  }
+
+  fx::RuntimeUBO head {};
+  Matrix2D inv = ctx.ctm;
+  if (!inv.invert()) inv = Matrix2D();
+  head.u_localFromDevice0 = {inv.a, inv.c, inv.tx, 0.0f};
+  head.u_localFromDevice1 = {inv.b, inv.d, inv.ty, 0.0f};
+  const Point ax = ctx.ctm.mapVector({1.0f, 0.0f});
+  const Point ay = ctx.ctm.mapVector({0.0f, 1.0f});
+  head.u_filterInfo = {std::hypot(ax.x, ax.y), std::hypot(ay.x, ay.y), ctx.linear ? 1.0f : 0.0f, static_cast<float>(count)};
+  for (size_t i = 0; i < count; i++) {
+    const FxImage& in = inputs[i];
+    if (!in) continue;
+    const float tw = in.texW(), th = in.texH();
+    head.u_inputUv[i] = {in.sx / tw, in.sy / th, -in.ox * in.sx / tw, -in.oy * in.sy / th};
+    head.u_inputRect[i] = contentUvRect(in);
+    head.u_inputTexel[i] = {1.0f / tw, 1.0f / th, in.edge == TileMode::Decal ? 0.0f : 1.0f, 1.0f};
+  }
+  std::vector<uint8_t> ubo(sizeof(head) + prog.uniform_size, 0);
+  std::memcpy(ubo.data(), &head, sizeof(head));
+  std::copy(rf.uniforms.begin(), rf.uniforms.end(), ubo.begin() + sizeof(head));
+
+  auto& ub = ctx.context->getTransientUniformBuffer();
+  pass->setVertexBuffer(ctx.context->getPositiveQuadVertex());
+  pass->setIndexBuffer(ctx.context->getPositiveQuadIndex());
+  pass->setIndexType(IndexType::UInt16);
+  pass->setElementCount(6);
+  pass->setInstanceCount(1);
+  pass->bindUniform(fx::Vertex_UBO, ub.emplaceUniform(vubo));
+  pass->bindUniform(fx::Fragment_UBO, ub.emplace(ByteView(ubo.data(), ubo.size()), alignof(fx::RuntimeUBO)));
+  const Arc<Sampler> sampler = linearSampler(ctx);
+  for (size_t i = 0; i < static_cast<size_t>(fx::RUNTIME_INPUTS); i++) {
+    if (!(prog.input_mask & (1u << i))) continue;
+    const auto binding = static_cast<uint8_t>(fx::s_input0 + i);
+    const bool given = i < count && inputs[i];
+    pass->bindTexture(binding, given ? inputs[i].texture : ctx.context->getDummyTexture());
+    pass->bindSampler(binding, sampler);
+  }
+  pass->draw();
+  ctx.cmd->endRenderPass(pass);
+}
+
+auto runtimeImage(FxContext& ctx, const RuntimeFilter& rf, const FxImage* inputs, size_t count) -> FxImage {
+  const FxImage& first = inputs[0];
+  if (!rf.program || !rf.program->getPrivate()->program) return first;
+  FRect given;
+  for (size_t i = 0; i < count; i++) {
+    if (inputs[i]) given = given.join(inputs[i].content);
+  }
+  const FRect draw = runtimeReach(rf, ctx.ctm, given, ctx.limit);
+  const bool keep = rf.region && rf.outside == RuntimeFilter::Outside::Input && first;
+  if (draw.empty()) return keep ? first : FxImage {};
+  FxImage out = makeTarget(ctx, keep ? first.content.join(draw) : draw);
+  if (!out) return {};
+  LoadOp load = LoadOp::Clear;
+  if (keep) {
+    runEffect(ctx, out, first, EffectParams {});
+    load = LoadOp::Load;
+  }
+  runtimePass(ctx, out, draw, load, rf, inputs, count);
+  return out;
+}
+
 } // namespace
 
 auto evaluateFilter(FxContext& ctx, const ImageFilter* filter, const FxImage& src) -> FxImage {
@@ -671,6 +819,12 @@ auto evaluateFilter(FxContext& ctx, const ImageFilter* filter, const FxImage& sr
       p.blend_mode = static_cast<int>(f.mode);
       runEffect(ctx, out, fg, p);
       return out;
+    }
+    case ImageFilterKind::Runtime: {
+      std::array<FxImage, fx::RUNTIME_INPUTS> inputs;
+      const size_t count = std::min(f.inputs.size(), inputs.size());
+      for (size_t i = 0; i < count; i++) inputs[i] = in(i);
+      return runtimeImage(ctx, f.runtime, inputs.data(), count);
     }
   }
   return src;

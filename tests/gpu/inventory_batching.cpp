@@ -499,6 +499,69 @@ void checkThumbnails(GLDevice& device, Context& context, const Arc<Texture>& sur
   CHECK_MSG(found, "a thumbnail of a picture does not show the picture");
 }
 
+/// Buttons as a toolkit draws views that hide their overflow: each under a clip of its own
+/// (its rect, rounded as it is), its background, its border and its picture inside. The clip
+/// cuts nothing of them away, so a row of buttons is a draw per layer, not per button - and
+/// where a picture does stick out of its button, it is cut all the same.
+void checkClippedButtons(GLDevice& device, Context& context, const Arc<Texture>& surface, const Pictures& p) {
+  struct Variant {
+    const char* name;
+    float radius;
+    float offset;   // of the buttons from whole pixels
+    bool filled;    // a background and a border on the clip's own outline
+    float overflow; // how far the picture sticks out of the button
+    unsigned most;  // draws
+  };
+  constexpr unsigned ANY = ~0u;
+  const Variant variants[] = {
+      {"rect", 0.0f, 0.0f, true, -10.0f, 2},           {"rect/off-grid", 0.0f, 0.5f, true, -10.0f, 2},
+      {"rounded/inside", 6.0f, 0.0f, false, -10.0f, 1}, {"rounded", 6.0f, 0.0f, true, -10.0f, 2},
+      {"rounded/off-grid", 6.0f, 0.5f, true, -10.0f, 2}, {"circle", SLOT / 2, 0.0f, true, -10.0f, 2},
+      {"rect/overflow", 0.0f, 0.0f, true, 3.0f, 2},     {"rounded/overflow", 6.0f, 0.0f, true, 3.0f, ANY},
+  };
+  const Color ground {0.08f, 0.08f, 0.1f, 1.0f};
+  for (const Variant& v : variants) {
+    const auto button = [&](Canvas& c, int i) {
+      Rect r = slotRect(i);
+      r = {r.min_x + v.offset, r.min_y + v.offset, r.max_x + v.offset, r.max_y + v.offset};
+      const RRect outline {r, Rounding(v.radius)};
+      const uint32_t saved = c.save();
+      c.clipRoundedRect(outline);
+      if (v.filled) {
+        Paint fill;
+        fill.color = Color {0.2f, 0.22f, 0.3f, 0.8f};
+        c.drawRoundedRect(fill, outline);
+        Paint border;
+        border.color = Color {0.85f, 0.75f, 0.4f, 0.8f};
+        border.style = PaintStyle::Stroke;
+        border.stroke.width = 1.0f;
+        c.drawRoundedRect(border, outline);
+      }
+      const float o = v.overflow;
+      c.drawImageRect(p.slot_bg, Rect {r.min_x - o, r.min_y - o, r.max_x + o, r.max_y + o}, SamplingOptions::Linear());
+      c.restore(saved);
+    };
+    unsigned draws = 0;
+    std::vector<uint8_t> batched;
+    for (int frame = 0; frame < 2; frame++) {
+      draws = 0;
+      batched = render(device, context, surface, &draws, 0, [&](Canvas& c) {
+        c.clearColor(ground);
+        for (int i = 0; i < COLS; i++) button(c, i);
+      });
+    }
+    std::vector<uint8_t> one_by_one = render(device, context, surface, nullptr, 0, [&](Canvas& c) { c.clearColor(ground); });
+    for (int i = 0; i < COLS; i++) {
+      one_by_one = render(device, context, surface, nullptr, 0, [&](Canvas& c) { button(c, i); });
+    }
+    size_t differing = 0;
+    for (size_t i = 0; i < batched.size(); i++) differing += batched[i] != one_by_one[i];
+    std::printf("  clipped buttons, %-17s %3u draws, %zu bytes differ\n", v.name, draws, differing);
+    CHECK_MSG(draws <= v.most, "%d buttons under %s clips take %u draws, %u would do", COLS, v.name, draws, v.most);
+    CHECK_MSG(differing <= 12, "buttons under %s clips: %zu bytes differ from the buttons drawn one by one", v.name, differing);
+  }
+}
+
 void runScene(GLDevice& device) {
   std::unique_ptr<Context> context(Context::Create(&device));
   CHECK(context != nullptr);
@@ -553,6 +616,7 @@ void runScene(GLDevice& device) {
   checkSamePixels(device, *context, surface, p, false);
   checkSamePixels(device, *context, surface, p, true);
   checkThumbnails(device, *context, surface);
+  checkClippedButtons(device, *context, surface, p);
   CHECK(g_errors == 0);
 }
 

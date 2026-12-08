@@ -722,6 +722,9 @@ struct DrawCommand {
   /// blending, see drawReplacingRect): its scissor is part of its shape, and a batch may not
   /// draw it under any other.
   bool exact_scissor = false;
+  /// The instance cuts itself to the scissor (narrowToScissor): it changes no pixel outside
+  /// it under any scissor that holds it, and may be drawn in a batch with a wider one.
+  bool clips_itself = false;
   /// More than 0 for an upright rect: how far inside its bounds the pixels it can change
   /// end (see writeReach). Its bounds are those of the rect and two pixels more; a rounded
   /// one reaches a pixel past its sides.
@@ -1559,6 +1562,16 @@ public:
     std::vector<int32_t> batch_below; // by batch: the one of its state drawn before it
     std::vector<int32_t> batch_above; // by batch: the one drawn after it
 
+    /// mergeBatches: by place in the drawing order, the next batch of the same state drawn
+    /// after it and the batch it went into (-1: none), and the places of the batches of
+    /// one state.
+    std::vector<int32_t> next_same;
+    std::vector<int32_t> merged_into;
+    std::vector<int32_t> places;
+    /// The commands of every batch, a list: its first by place, the next one by command.
+    std::vector<int32_t> first_command;
+    std::vector<int32_t> next_command;
+
     /// Where every batch is drawn (batchOrder) and how many batches each level has.
     std::vector<uint32_t> orders; // by batch
     std::vector<uint32_t> level_sizes;
@@ -1854,6 +1867,72 @@ public:
     }
 
     return false;
+  }
+
+  /// The rounded rect a command draws nothing outside of, in device pixels: its own shape if
+  /// it is an upright rounded rect, else the box of its quad. False if there is none to tell.
+  static auto shapeOf(const DrawCommand& cmd, Rect& rect, Rounding& rounding) -> bool {
+    return std::visit([&]<typename Instance>(const Instance& inst) -> bool {
+      if constexpr (requires { inst.a_bounds; inst.a_transform0; }) {
+        // Upright: the corners of a turned rect are not where the test below looks for them.
+        const float sx = inst.a_transform0.x, sy = inst.a_transform1.y;
+        if (inst.a_transform0.y != 0.0f || inst.a_transform1.x != 0.0f || !(sx > 0.0f) || !(sy > 0.0f)) return false;
+        float out = 0.0f; // a stroke of an SDF shape lies half outside its outline
+        Rounding r {};
+        if constexpr (requires { inst.a_rounding; }) {
+          bool rounded = sx == sy;
+          if constexpr (requires { inst.a_shape; }) {
+            if (inst.a_shape == SHAPE_LINE) return false;
+            rounded = rounded && inst.a_shape == SHAPE_RECT;
+            out = std::max(inst.a_thickness, 0.0f) * 0.5f;
+          }
+          // Corners that are not known to be round count as square: the box holds the shape.
+          if (rounded && inst.a_rounding.x >= 0.0f) {
+            r = {(inst.a_rounding.x + out) * sx, (inst.a_rounding.y + out) * sx, (inst.a_rounding.z + out) * sx, (inst.a_rounding.w + out) * sx};
+          }
+        }
+        rect = {inst.a_transform0.z - out * sx, inst.a_transform1.z - out * sy,
+                inst.a_transform0.z + (inst.a_bounds.x + out) * sx, inst.a_transform1.z + (inst.a_bounds.y + out) * sy};
+        rounding = r;
+        return rect.max_x > rect.min_x && rect.max_y > rect.min_y;
+      } else {
+        return false;
+      }
+    }, cmd.instance);
+  }
+
+  /// Whether the clip cuts nothing of the command away: its shape lies inside the clip's, as
+  /// the background and the border of a view do under the view's own rounded clip. Such a
+  /// draw is its own coverage along the edges the two share, and needs neither the mask nor
+  /// a state apart from the same draw under another clip.
+  static auto maskContainsShape(const LogicalClipMask& mask, const DrawCommand& cmd) -> bool {
+    const Matrix2D& m = mask.transform;
+    if (mask.kind != ClipMaskKind::Rect || m.b != 0.0f || m.c != 0.0f || !(m.a > 0.0f) || m.a != m.d) return false;
+    Rect shape;
+    Rounding rounding;
+    if (!shapeOf(cmd, shape, rounding)) return false;
+    constexpr float SLACK = 1.0f / 64.0f; // of a pixel: below what the coverage can show
+    const Rect clip {mask.rect.min_x * m.a + m.tx, mask.rect.min_y * m.d + m.ty, mask.rect.max_x * m.a + m.tx, mask.rect.max_y * m.d + m.ty};
+    if (shape.min_x < clip.min_x - SLACK || shape.min_y < clip.min_y - SLACK || shape.max_x > clip.max_x + SLACK ||
+        shape.max_y > clip.max_y + SLACK) {
+      return false;
+    }
+    // A corner of the clip at (kx, ky), rounded by `rc`, pointing inwards along (dx, dy); the
+    // corner of the shape on the same side at (px, py), rounded by `rs`.
+    const auto corner = [&](float kx, float ky, float dx, float dy, float rc, float px, float py, float rs) -> bool {
+      rc *= m.a;
+      if (!(rc > 0.0f)) return true;
+      // How far the shape's corner is past the centre of the clip's arc, towards the corner.
+      const float ux = (kx + dx * rc - px) * dx, uy = (ky + dy * rc - py) * dy;
+      if (ux <= 0.0f || uy <= 0.0f) return true; // not in the quarter the arc cuts
+      const float vx = ux - rs, vy = uy - rs;    // the same for the centre of the shape's arc
+      if (vx >= 0.0f && vy >= 0.0f) return std::sqrt(vx * vx + vy * vy) + rs <= rc + SLACK;
+      return std::sqrt(ux * ux + uy * uy) <= rc + SLACK; // even its square corner is inside
+    };
+    return corner(clip.min_x, clip.min_y, 1.0f, 1.0f, mask.rounding.tl, shape.min_x, shape.min_y, rounding.tl) &&
+           corner(clip.max_x, clip.min_y, -1.0f, 1.0f, mask.rounding.tr, shape.max_x, shape.min_y, rounding.tr) &&
+           corner(clip.min_x, clip.max_y, 1.0f, -1.0f, mask.rounding.bl, shape.min_x, shape.max_y, rounding.bl) &&
+           corner(clip.max_x, clip.max_y, -1.0f, -1.0f, mask.rounding.br, shape.max_x, shape.max_y, rounding.br);
   }
 
   static auto maskCanUseScissorOnly(const LogicalClipMask& mask) -> bool {
@@ -2332,7 +2411,7 @@ public:
         }
 
         // The scissor does it, or the command is inside the part of the mask that is solid.
-        if (mask.scissor_only || maskContainsSafeInner(mask, cmd.bounds)) {
+        if (mask.scissor_only || maskContainsSafeInner(mask, cmd.bounds) || maskContainsShape(mask, cmd)) {
           continue;
         }
       } else {
@@ -2391,6 +2470,37 @@ public:
     return true;
   }
 
+  /// A draw that reaches past its scissor can only be drawn under that scissor, so a row of
+  /// views that each clip their own background is a batch per view. The SDF and the image
+  /// programs cut their quad to a rect of the instance (a_clip, in the units of the shape):
+  /// narrowed to the scissor, it cuts the same pixels away as the scissor does - both lie on
+  /// pixel boundaries - and the draw no longer depends on the scissor it is drawn under.
+  void narrowToScissor(DrawCommand& cmd) {
+    // Nearly every draw is well inside its clip: its bounds tell, with no reach to work out.
+    const BoundingBox& clip = cmd.clip_bounds;
+    if (cmd.bounds.min.x >= clip.min.x && cmd.bounds.min.y >= clip.min.y && cmd.bounds.max.x <= clip.max.x && cmd.bounds.max.y <= clip.max.y) {
+      return;
+    }
+    if (cmd.exact_scissor || cmd.deferred_filter) return;
+    const PixelRect scissor = pixelsOf(cmd.scissor);
+    if (scissor.empty() || scissor.contains(writeReach(cmd))) return;
+    cmd.clips_itself = std::visit([&]<typename Instance>(Instance& inst) -> bool {
+      if constexpr (requires { inst.a_clip; inst.a_transform0; }) {
+        const float sx = inst.a_transform0.x, sy = inst.a_transform1.y;
+        if (inst.a_transform0.y != 0.0f || inst.a_transform1.x != 0.0f || !(sx > 0.0f) || !(sy > 0.0f)) return false;
+        const vec4 cut = {std::max(inst.a_clip.x, (static_cast<float>(scissor.x0) - inst.a_transform0.z) / sx),
+                          std::max(inst.a_clip.y, (static_cast<float>(scissor.y0) - inst.a_transform1.z) / sy),
+                          std::min(inst.a_clip.z, (static_cast<float>(scissor.x1) - inst.a_transform0.z) / sx),
+                          std::min(inst.a_clip.w, (static_cast<float>(scissor.y1) - inst.a_transform1.z) / sy)};
+        if (!(cut.z > cut.x) || !(cut.w > cut.y)) return false;
+        inst.a_clip = cut;
+        return true;
+      } else {
+        return false;
+      }
+    }, cmd.instance);
+  }
+
   /// Makes a command made with newCommand() part of the current segment. Returns false if
   /// it was culled: the command is then gone.
   auto addCommand(DrawCommand& cmd) -> bool {
@@ -2403,6 +2513,7 @@ public:
       dropCommand(cmd);
       return false;
     }
+    narrowToScissor(cmd);
     Segment& seg = layer->segments.back();
     seg.markDirty(toFRect(intersectBounds(cmd.bounds, cmd.clip_bounds)));
     seg.commands.push_back(&cmd);
@@ -2701,6 +2812,12 @@ public:
   /// by (reach_inset, set where the command is made), which are in the first cache line of
   /// a command that buildBatches reads anyway.
   static auto writeReach(const DrawCommand& c) -> PixelRect {
+    const PixelRect reach = shapeReach(c);
+    return c.clips_itself ? reach.intersect(pixelsOf(c.scissor)) : reach;
+  }
+
+  /// writeReach() of the draw under no scissor.
+  static auto shapeReach(const DrawCommand& c) -> PixelRect {
     // Other blend modes may change a pixel they do not cover, and a replacing rect writes all
     // of its quad; a filtered layer is placed when it is encoded.
     if (c.reach_inset > 0.0f && c.blend_mode == BlendMode::SrcOver && !c.exact_scissor && !c.deferred_filter) {
@@ -2939,6 +3056,119 @@ public:
     // (The keys are not told where their batches went: that would be one more pass over
     // them. batchOf looks it up.)
     sort.moved = true;
+    mergeBatches();
+  }
+
+  /// A batch is opened as low as its first command allows, and a command that has to be
+  /// drawn higher cannot join it: the upper row of a hotbar lies on bare ground and the
+  /// lower one over a shade, so the backgrounds, the frames and the icons of the two rows
+  /// came out as two batches each. The lower batch could have been opened higher just as
+  /// well - where the other one is - if nothing drawn in between shares a pixel with it.
+  ///
+  /// So, once the batches are in order: from the last one down, a batch goes into the next
+  /// batch of its state above it when no batch between the two reaches its pixels. From the
+  /// top, because what is drawn over a batch has to leave first: the icons of the upper row
+  /// join those of the lower one, which frees the frames, which frees the backgrounds.
+  ///
+  /// A bounded look, like the rest of the sorting: a batch left where it is costs a draw.
+  void mergeBatches() {
+    const size_t count = batches.size();
+    sort.next_same.assign(count, -1);
+    bool any = false;
+    for (int32_t last : sort.last_batch) {
+      if (last < 0 || sort.batch_below[static_cast<size_t>(last)] < 0) continue; // one batch
+      sort.places.clear();
+      for (int32_t bi = last; bi >= 0; bi = sort.batch_below[static_cast<size_t>(bi)]) {
+        sort.places.push_back(static_cast<int32_t>(sort.orders[static_cast<size_t>(bi)]));
+      }
+      std::sort(sort.places.begin(), sort.places.end());
+      for (size_t i = 0; i + 1 < sort.places.size(); i++) {
+        sort.next_same[static_cast<size_t>(sort.places[i])] = sort.places[i + 1];
+      }
+      any = true;
+    }
+    if (!any) return;
+
+    // Two batches are told apart by their commands: the pixels a batch reaches as a whole
+    // are those of everything between the first and the last of its draws - the digits over
+    // a row of slots and a label at the bottom of the screen.
+    sort.first_command.assign(count, -1);
+    sort.next_command.resize(sort.keys.size());
+    for (size_t i = sort.keys.size(); i-- > 0;) {
+      int32_t& first = sort.first_command[sort.orders[sort.keys[i].batch]];
+      sort.next_command[i] = first;
+      first = static_cast<int32_t>(i);
+    }
+    constexpr size_t MOST_BETWEEN = 64;
+    size_t looks_left = 4096 + 4 * sort.keys.size(); // pairs of commands compared
+    const auto share_pixel = [&](size_t a, size_t b) -> bool {
+      if (batches[a].reach.intersect(batches[b].reach).empty()) return false;
+      for (int32_t i = sort.first_command[a]; i >= 0; i = sort.next_command[static_cast<size_t>(i)]) {
+        const PixelRect& reach = sort.keys[static_cast<size_t>(i)].reach;
+        if (reach.intersect(batches[b].reach).empty()) continue;
+        for (int32_t j = sort.first_command[b]; j >= 0; j = sort.next_command[static_cast<size_t>(j)]) {
+          if (looks_left == 0) return true; // not known: as if they did
+          looks_left--;
+          if (!reach.intersect(sort.keys[static_cast<size_t>(j)].reach).empty()) return true;
+        }
+      }
+      return false;
+    };
+    sort.merged_into.assign(count, -1);
+    bool merged = false;
+    for (size_t at = count; at-- > 0;) {
+      int32_t into = sort.next_same[at];
+      if (into < 0) continue;
+      while (sort.merged_into[static_cast<size_t>(into)] >= 0) into = sort.merged_into[static_cast<size_t>(into)];
+      const size_t above = static_cast<size_t>(into);
+      if (above - at - 1 > MOST_BETWEEN || looks_left == 0) continue;
+      CommandBatch& batch = batches[at];
+      CommandBatch& target = batches[above];
+      if (!(batch.scissor == target.scissor)) {
+        // As canShareScissor: one scissor for both uncovers nothing either had cut away.
+        if (batch.proto->exact_scissor || target.proto->exact_scissor) continue;
+        const PixelRect own = pixelsOf(batch.scissor), other = pixelsOf(target.scissor);
+        const PixelRect both = own.join(other);
+        const PixelRect shown = batch.reach.intersect(both), target_shown = target.reach.intersect(both);
+        if ((!shown.empty() && !own.contains(shown)) || (!target_shown.empty() && !other.contains(target_shown))) continue;
+      }
+      bool free = true;
+      for (size_t between = at + 1; between < above && free; between++) {
+        free = sort.merged_into[between] >= 0 || !share_pixel(at, between);
+      }
+      if (!free) continue;
+      if (!(batch.scissor == target.scissor)) {
+        target.clip_bounds = unionBounds(target.clip_bounds, batch.clip_bounds);
+        target.scissor = toScissor(target.clip_bounds, surface_size);
+      }
+      target.reach = target.reach.join(batch.reach);
+      target.data_bytes += batch.data_bytes;
+      int32_t* end = &sort.first_command[above];
+      while (*end >= 0) end = &sort.next_command[static_cast<size_t>(*end)];
+      *end = sort.first_command[at];
+      sort.merged_into[at] = into;
+      merged = true;
+    }
+    if (!merged) return;
+
+    // The batches that are left move together; `next_same` turns into where each place went.
+    size_t kept = 0;
+    for (size_t at = 0; at < count; at++) {
+      if (sort.merged_into[at] >= 0) continue;
+      sort.next_same[at] = static_cast<int32_t>(kept);
+      if (kept != at) batches[kept] = std::move(batches[at]);
+      kept++;
+    }
+    batches.resize(kept);
+    for (size_t at = 0; at < count; at++) {
+      int32_t into = sort.merged_into[at];
+      if (into < 0) continue;
+      while (sort.merged_into[static_cast<size_t>(into)] >= 0) into = sort.merged_into[static_cast<size_t>(into)];
+      sort.next_same[at] = sort.next_same[static_cast<size_t>(into)];
+    }
+    for (uint32_t& order : sort.orders) {
+      order = static_cast<uint32_t>(sort.next_same[order]);
+    }
   }
 
   /// The batch a command was given, where orderBatches left it.
@@ -4901,6 +5131,7 @@ public:
     ctx.format = PixelFormat::R16G16B16A16Float;
     ctx.flip_offscreen = isGl();
     ctx.dither = props.dither;
+    ctx.linear = working_space.transfer.isLinear();
     ctx.limit = surfaceRect();
     return ctx;
   }

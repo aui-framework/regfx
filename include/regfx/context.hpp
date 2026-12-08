@@ -16,6 +16,7 @@ struct REGFX_API Resources {
   ResourceProc proc = nullptr;
 };
 
+class FilterProgram;
 class FontManager;
 class Image;
 
@@ -113,6 +114,12 @@ public:
   auto createRenderProgram(Resources resources, ErrorCallback error_callback, std::string_view vert_name, std::string_view frag_name, std::string_view label) -> Arc<Program>;
 
   auto createComputeProgram(Resources resources, ErrorCallback error_callback, std::string_view compute_name, std::string_view label) -> Arc<Program>;
+
+  /// The fragment stage `frag_name` of an application filter (ImageFilter::Runtime), written
+  /// with include/regfx/shaders/filter.hlsl. Null, and reported, when the resource has no stage
+  /// for the device or its bindings are not those of the header; null, and not reported, when
+  /// there is no such resource or createObjects did not find fx_runtime.vert.rgsh.
+  auto createFilterProgram(Resources resources, ErrorCallback error_callback, std::string_view frag_name) -> Arc<FilterProgram>;
 
   /// Loads the built-in shader programs and shared resources. Call once, before drawing.
   auto createObjects(Resources resources, ErrorCallback error_callback) -> bool;

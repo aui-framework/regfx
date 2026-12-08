@@ -437,6 +437,12 @@ auto ColorFilter::affectsTransparentBlack() const -> bool {
 // ImageFilter
 // ---------------------------------------------------------------------------------------------
 
+FilterProgram::FilterProgram(FilterProgramPrivate* p) : pimpl(p) {}
+FilterProgram::~FilterProgram() { delete pimpl; }
+
+auto FilterProgram::getUniformSize() const -> size_t { return pimpl->uniform_size; }
+auto FilterProgram::getInputMask() const -> uint32_t { return pimpl->input_mask; }
+
 ImageFilter::ImageFilter(ImageFilterPrivate* p) : pimpl(p) {}
 ImageFilter::~ImageFilter() { delete pimpl; }
 
@@ -527,6 +533,16 @@ auto ImageFilter::Merge(std::vector<Arc<ImageFilter>> inputs) -> Arc<ImageFilter
 auto ImageFilter::Blend(BlendMode mode, Arc<ImageFilter> background, Arc<ImageFilter> foreground) -> Arc<ImageFilter> {
   auto [f, p] = makeImageFilter(ImageFilterKind::Blend, {std::move(background), std::move(foreground)});
   p->mode = mode;
+  return f;
+}
+
+auto ImageFilter::Runtime(RuntimeFilter filter, std::vector<Arc<ImageFilter>> inputs) -> Arc<ImageFilter> {
+  Arc<ImageFilter> first = inputs.empty() ? nullptr : inputs.front();
+  if (!filter.program || filter.uniforms.size() > filter.program->getUniformSize()) return first;
+  if (inputs.empty()) inputs.emplace_back();
+  if (inputs.size() > fx::RUNTIME_INPUTS) inputs.resize(fx::RUNTIME_INPUTS);
+  auto [f, p] = makeImageFilter(ImageFilterKind::Runtime, std::move(inputs));
+  p->runtime = std::move(filter);
   return f;
 }
 

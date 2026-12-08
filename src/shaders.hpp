@@ -402,6 +402,30 @@ constexpr uint8_t Fragment_UBO = 1;
 constexpr uint8_t s_src0 = 2;
 constexpr uint8_t s_src1 = 3;
 
+// ImageFilter::Runtime: fx_runtime.vert and a fragment stage of the application, made with
+// include/regfx/shaders/filter.hlsl.
+
+constexpr int RUNTIME_INPUTS = 4;
+/// Binding of the first input; the others follow.
+constexpr uint8_t s_input0 = 2;
+
+struct std140 RuntimeVertexUBO {
+  vec4 u_clip;   // clip = device * xy + zw
+  vec4 u_axes;   // device = a_pos.x * xy + a_pos.y * zw + u_origin.xy
+  vec4 u_origin;
+};
+
+/// The start of the fragment stage's FragmentUBO; the parameters of the filter follow it.
+struct std140 RuntimeUBO {
+  vec4 u_localFromDevice0;
+  vec4 u_localFromDevice1;
+  vec4 u_filterInfo; // xy: device pixels per local unit, z: linear working space, w: inputs
+  vec4 u_inputUv[RUNTIME_INPUTS];
+  vec4 u_inputRect[RUNTIME_INPUTS];
+  vec4 u_inputTexel[RUNTIME_INPUTS]; // 1/w, 1/h, edge (0 decal, 1 clamp), 1 if given
+};
+static_assert(sizeof(RuntimeUBO) == 240);
+
 } // namespace fx
 
 } // namespace regfx

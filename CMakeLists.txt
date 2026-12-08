@@ -297,7 +297,8 @@ function(regfx_compile_prebuilt_shader outputs_var output_dir shader_source)
     # rgshader reports no includes, and a shader includes the others of its directory or of
     # shaders/ (sdf_shape.hlsl, transfer.hlsl, ...): every one of them is a dependency.
     file(GLOB shader_includes CONFIGURE_DEPENDS "${shader_dir}/*.hlsl" "${shader_dir}/*.hlsli"
-            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.hlsl" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/*.hlsli")
+            "${PROJECT_SOURCE_DIR}/shaders/*.hlsl" "${PROJECT_SOURCE_DIR}/shaders/*.hlsli"
+            "${PROJECT_SOURCE_DIR}/include/regfx/shaders/*.hlsl")
 
     set(outputs ${${outputs_var}})
     foreach (backend IN LISTS REGFX_SHADER_TARGETS)
@@ -338,6 +339,7 @@ if (REGFX_COMPILER AND NOT CMAKE_CROSSCOMPILING)
     compile_regfx_core_shader("shaders/fx_blur.frag.hlsl")
     compile_regfx_core_shader("shaders/fx_morph.frag.hlsl")
     compile_regfx_core_shader("shaders/fx_effect.frag.hlsl")
+    compile_regfx_core_shader("shaders/fx_runtime.vert.hlsl")
     compile_regfx_core_shader("shaders/path.vert.hlsl" COMPILE_FLAGS --instance-loc 1)
     compile_regfx_core_shader("shaders/path.frag.hlsl")
     compile_regfx_core_shader("shaders/path_ds.frag.hlsl")

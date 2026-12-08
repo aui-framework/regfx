@@ -2,7 +2,9 @@
 
 #include <regfx/color_space.hpp>
 #include <regfx/core.hpp>
+#include <cstring>
 #include <initializer_list>
+#include <optional>
 #include <vector>
 
 namespace regfx {
@@ -180,6 +182,62 @@ struct REGFX_API BoxShadow {
 // Image filters
 // ---------------------------------------------------------------------------------------------
 
+class FilterProgramPrivate;
+
+/// The fragment stage of an application filter, ready to draw with: made by
+/// Context::createFilterProgram from a shader written with include/regfx/shaders/filter.hlsl.
+/// Make it once and keep it: the pipelines made for it live as long as the Context does.
+class REGFX_API FilterProgram final : public Resource {
+private:
+  FilterProgramPrivate* pimpl;
+
+public:
+  explicit FilterProgram(FilterProgramPrivate* pimpl);
+  ~FilterProgram() override;
+
+  /// Bytes of the shader's parameters (REGFX_FILTER_PARAMS), 0 if it has none.
+  auto getUniformSize() const -> size_t;
+  /// Inputs the shader samples: bit i for sampleInput<i>.
+  auto getInputMask() const -> uint32_t;
+
+  auto getPrivate() const -> FilterProgramPrivate* { return pimpl; }
+};
+
+/// An application filter for ImageFilter::Runtime: one pass of its fragment stage over what the
+/// filter puts out. What it reads and writes is told here, in local units, for the canvas to
+/// size layers and targets by; a shader that reads or draws past it is cut off.
+struct REGFX_API RuntimeFilter {
+  Arc<FilterProgram> program;
+  /// The shader's REGFX_FILTER_PARAMS, as laid out in its constant buffer; zeros past the end.
+  std::vector<uint8_t> uniforms;
+
+  /// How far from its own position a pixel reads its inputs. 0: only where it is.
+  Point read_radius;
+  /// False: the shader may draw where every input is transparent (a generator, or a colour
+  /// matrix that adds); it then runs everywhere it may, within the layer's limit or `region`.
+  bool transparent_stays_transparent = true;
+
+  struct Region {
+    Point min;
+    Point max;
+  };
+  /// Where the shader runs, in local coordinates; a rotated rectangle on the device is drawn as
+  /// such. None: everywhere around its inputs.
+  std::optional<Region> region;
+  /// With a region: what the filter puts out outside it.
+  enum class Outside : uint8_t {
+    Input,       // the first input, as it is
+    Transparent, // nothing
+  };
+  Outside outside = Outside::Input;
+
+  template<class T>
+  void setUniforms(const T& value) {
+    uniforms.resize(sizeof(T));
+    std::memcpy(uniforms.data(), &value, sizeof(T));
+  }
+};
+
 class ImageFilterPrivate;
 
 /// GPU image-processing graph applied to a layer on restore (or to the backdrop behind it).
@@ -211,6 +269,10 @@ public:
   static auto Merge(std::vector<Arc<ImageFilter>> inputs) -> Arc<ImageFilter>;
   /// background (dst) blended with foreground (src) using `mode`.
   static auto Blend(BlendMode mode, Arc<ImageFilter> background, Arc<ImageFilter> foreground = nullptr) -> Arc<ImageFilter>;
+  /// A pass of an application shader over `inputs` (at most four; none: the source, a null
+  /// entry: the source). Without a program, or with more parameters than the shader takes,
+  /// the first input as it is.
+  static auto Runtime(RuntimeFilter filter, std::vector<Arc<ImageFilter>> inputs = {}) -> Arc<ImageFilter>;
   // NOLINTEND(readability-identifier-naming)
 
   auto getPrivate() const -> ImageFilterPrivate* { return pimpl; }
