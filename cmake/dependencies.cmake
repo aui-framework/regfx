@@ -4,8 +4,9 @@
 
 include("${CMAKE_CURRENT_LIST_DIR}/aui.boot.cmake")
 
-# Old projects (FreeType, ...) ask for CMake < 3.5, which CMake 4 refuses.
-set(_regfx_policy_arg -DCMAKE_POLICY_VERSION_MINIMUM=3.5)
+# Old projects (FreeType, ...) ask for CMake < 3.5, which CMake 4 refuses. Those older than 3.15 (HarfBuzz) also ignore
+# CMAKE_MSVC_RUNTIME_LIBRARY without CMP0091: a static CRT of the application would not match their dynamic one.
+set(_regfx_policy_arg -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POLICY_DEFAULT_CMP0091=NEW)
 set(_regfx_third_party "${CMAKE_CURRENT_LIST_DIR}/../third_party")
 
 # FreeType and HarfBuzz are installed packages: HarfBuzz links the bundled FreeType, and is built
