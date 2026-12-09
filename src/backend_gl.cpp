@@ -11,7 +11,9 @@
 #include <cstring>
 #include <optional>
 #include <chrono>
-#include <thread>
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
 
 namespace regfx {
 
@@ -1002,26 +1004,54 @@ public:
 
   void wait(uint64_t timeout_ns) final {
     if (!handle) return;
-    auto start_time = std::chrono::steady_clock::now();
-    while (true) {
-      GLenum result = shared->gl.ClientWaitSync(handle, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
-      if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED) {
-        return;
-      }
-      if (result == GL_WAIT_FAILED) {
-        // A lost context or a sync that is not one: it would never be signaled.
-        return;
-      }
-      if (timeout_ns == 0) {
-        return;
-      }
-      auto elapsed = std::chrono::steady_clock::now() - start_time;
-      auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-      if (timeout_ns != UINT64_MAX && elapsed_ns >= timeout_ns) {
-        return;
-      }
-      std::this_thread::yield();
+    const auto& gl = shared->gl;
+    // The first call also flushes: a sync is not reached by a GPU that has not been given the commands before it.
+    // The frame is usually done by now, and a poll costs nothing.
+    GLenum result = gl.ClientWaitSync(handle, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+    if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED) {
+      return;
     }
+    if (result == GL_WAIT_FAILED) {
+      // A lost context or a sync that is not one: it would never be signaled.
+      return;
+    }
+    if (timeout_ns == 0) {
+      return;
+    }
+    const auto start_time = std::chrono::steady_clock::now();
+    // What is left of the timeout, 0 once it has run out.
+    const auto remaining = [&]() -> uint64_t {
+      if (timeout_ns == UINT64_MAX) return UINT64_MAX;
+      const auto elapsed = std::chrono::steady_clock::now() - start_time;
+      const auto elapsed_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+      return elapsed_ns < timeout_ns ? timeout_ns - elapsed_ns : 0;
+    };
+#if defined(__EMSCRIPTEN__)
+    // WebGL 2 signals a sync between tasks of the browser only, and clientWaitSync takes no timeout to speak of
+    // (MAX_CLIENT_WAIT_TIMEOUT_WEBGL, 0 in Chrome; more is INVALID_OPERATION): only a stack that can be unwound can wait.
+    if (!emscripten_has_asyncify()) return;
+    while (remaining() != 0) {
+      emscripten_sleep(1);
+      result = gl.ClientWaitSync(handle, 0, 0);
+      if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED || result == GL_WAIT_FAILED) {
+        return;
+      }
+    }
+#else
+    // Then sleep in the driver until the sync is signaled: polling with yield() keeps a core busy for as long as the
+    // GPU takes. The timeout is cut to a slice because drivers clamp it to a limit of their own.
+    constexpr uint64_t SLICE_NS = 100'000'000;
+    while (true) {
+      const uint64_t left = remaining();
+      if (left == 0) {
+        return;
+      }
+      result = gl.ClientWaitSync(handle, 0, std::min(SLICE_NS, left));
+      if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED || result == GL_WAIT_FAILED) {
+        return;
+      }
+    }
+#endif
   }
 
   void reset() final {

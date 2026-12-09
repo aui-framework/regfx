@@ -142,6 +142,15 @@ if (REGFX_GPU_OPENGL AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND NOT ANDROID)
         target_compile_definitions(regfx_hud_slots_batching PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
         regfx_add_test(regfx_hud_slots_batching gpu COMMAND regfx_hud_slots_batching)
 
+        # The gamut mapping of the video renderer: BT.2020 patches to an sRGB target.
+        if (REGFX_VIDEO)
+            regfx_add_test_executable(regfx_video_gamut gpu/video_gamut.cpp)
+            target_include_directories(regfx_video_gamut PRIVATE "${REGFX_TEST_EGL_INCLUDE_DIR}")
+            target_link_libraries(regfx_video_gamut PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
+            target_compile_definitions(regfx_video_gamut PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
+            regfx_add_test(regfx_video_gamut gpu COMMAND regfx_video_gamut)
+        endif ()
+
         # ImageFilter::Runtime with fragment stages of the test, compiled here with rgshader.
         if (REGFX_COMPILER AND NOT CMAKE_CROSSCOMPILING AND "gl" IN_LIST REGFX_SHADER_TARGETS AND "gles" IN_LIST REGFX_SHADER_TARGETS)
             set(_regfx_runtime_filter_shaders)

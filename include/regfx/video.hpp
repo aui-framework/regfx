@@ -301,6 +301,11 @@ struct REGFX_API ColorMapParams {
   GamutMapping gamut_mapping = GamutMapping::Perceptual;
   float perceptual_knee = 0.70f;
   float saturation = 1.0f;
+  // What drives the tone curve, [0, 1]. 1: the brightest channel. Saturation is kept and nothing
+  // is left above the target peak, but saturated colours come out darker than neutral ones of
+  // the same intensity. 0: the ICtCp intensity. Brightness is kept, and bright saturated colours
+  // fade towards white in the gamut mapping (with GamutMapping::Clip they shift in hue instead).
+  float highlight_saturation = 1.0f;
   float exposure = 1.0f;
   PeakDetectParams peak_detect = {};
 };

@@ -918,7 +918,8 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
     const double scene_avg = color.hdr.scene_avg > 0.0f ? pqEncode(color.hdr.scene_avg) : 0.0;
     u.tone2 = toF4(tm_param, scene_avg, cm.saturation, std::clamp(cm.perceptual_knee, 0.0f, 0.99f));
     const double floor_nits = std::max(static_cast<double>(cm.peak_detect.minimum_peak) * SDR_WHITE_NITS, dst_peak_nits);
-    u.peak = toF4(pqEncode(std::min(floor_nits, src_peak_nits)), pqEncode(src_peak_nits), dst_peak_nits / SDR_WHITE_NITS);
+    u.peak = toF4(pqEncode(std::min(floor_nits, src_peak_nits)), pqEncode(src_peak_nits), dst_peak_nits / SDR_WHITE_NITS,
+                  std::clamp(cm.highlight_saturation, 0.0f, 1.0f));
 
     PassTarget t;
     t.texture = target.texture;
