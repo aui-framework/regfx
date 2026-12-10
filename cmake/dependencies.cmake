@@ -50,7 +50,8 @@ auib_import(lunasvg https://github.com/sammycage/lunasvg
         VERSION efcc2a130dc079fe57ce21edcb557c88830f8228
         LINK STATIC
         PATCHES "${_regfx_third_party}/lunasvg.patch"
-        CMAKE_ARGS -DLUNASVG_DISABLE_LOAD_SYSTEM_FONTS=ON ${_regfx_policy_arg})
+        # svg2png would need a signing team on iOS
+        CMAKE_ARGS -DLUNASVG_DISABLE_LOAD_SYSTEM_FONTS=ON -DLUNASVG_BUILD_EXAMPLES=OFF ${_regfx_policy_arg})
 
 if (REGFX_GPU_VULKAN AND NOT APPLE)
     auib_import(VulkanHeaders https://github.com/KhronosGroup/Vulkan-Headers
