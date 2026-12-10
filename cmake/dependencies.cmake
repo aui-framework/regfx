@@ -9,6 +9,13 @@ include("${CMAKE_CURRENT_LIST_DIR}/aui.boot.cmake")
 set(_regfx_policy_arg -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_POLICY_DEFAULT_CMP0091=NEW)
 set(_regfx_third_party "${CMAKE_CURRENT_LIST_DIR}/../third_party")
 
+# A shared regfx links its dependencies statically and exports none of their symbols (see REGFX_LIB_TYPE in
+# CMakeLists.txt): the application may have other copies of them. A parent that passes one via OVERRIDE wins anyway.
+unset(_regfx_private)
+if (BUILD_SHARED_LIBS)
+    set(_regfx_private PRIVATE)
+endif ()
+
 # FreeType and HarfBuzz are installed packages: HarfBuzz links the bundled FreeType, and is built
 # without it when FreeType is external.
 if (NOT REGFX_EXTERNAL_FREETYPE)
@@ -21,17 +28,17 @@ if (NOT REGFX_EXTERNAL_FREETYPE)
     endif ()
     auib_import(ZLIB https://github.com/aui-framework/zlib-ng
             VERSION b583a325937227d7834ae541cf88c1f273da113e
-            LINK STATIC
+            LINK STATIC ${_regfx_private}
             CMAKE_ARGS ${_regfx_zlib_args} ${_regfx_policy_arg})
     auib_import(PNG https://github.com/pnggroup/libpng
             VERSION v1.6.59
-            LINK STATIC
+            LINK STATIC ${_regfx_private}
             CMAKE_ARGS -DPNG_SHARED=OFF -DPNG_STATIC=ON -DPNG_FRAMEWORK=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF
                        ${_regfx_policy_arg})
     # FT_DISABLE_ZLIB: FreeType's own zlib for gzip-compressed fonts, libpng links the one above
     auib_import(freetype https://gitlab.freedesktop.org/freetype/freetype.git
             VERSION VER-2-13-3
-            LINK STATIC
+            LINK STATIC ${_regfx_private}
             PATCHES "${_regfx_third_party}/freetype.patch"
             CMAKE_ARGS -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_REQUIRE_PNG=ON
                        -DFT_DISABLE_BROTLI=ON ${_regfx_policy_arg})
@@ -45,7 +52,7 @@ if (NOT REGFX_EXTERNAL_HARFBUZZ)
     endif ()
     auib_import(harfbuzz https://github.com/harfbuzz/harfbuzz
             VERSION 10.2.0
-            LINK STATIC
+            LINK STATIC ${_regfx_private}
             PATCHES "${_regfx_third_party}/harfbuzz.patch"
             CMAKE_ARGS -DHB_BUILD_SUBSET=OFF -DHB_HAVE_FREETYPE=${_regfx_hb_freetype} -DHB_HAVE_CORETEXT=OFF
                        ${_regfx_policy_arg})
@@ -53,7 +60,7 @@ endif ()
 
 auib_import(SheenBidi https://github.com/Tehreer/SheenBidi
         VERSION v3.0.0
-        LINK STATIC
+        LINK STATIC ${_regfx_private}
         CMAKE_ARGS -DSB_CONFIG_UNITY=ON -DBUILD_TESTING=OFF -DBUILD_GENERATOR=OFF ${_regfx_policy_arg})
 
 # No CMake project: the patch adds a CMakeLists.txt that only sets libunibreak_ROOT (the sources
@@ -65,14 +72,14 @@ auib_import(libunibreak https://github.com/adah1972/libunibreak
 
 auib_import(lunasvg https://github.com/sammycage/lunasvg
         VERSION efcc2a130dc079fe57ce21edcb557c88830f8228
-        LINK STATIC
+        LINK STATIC ${_regfx_private}
         PATCHES "${_regfx_third_party}/lunasvg.patch"
         # svg2png would need a signing team on iOS
         CMAKE_ARGS -DLUNASVG_DISABLE_LOAD_SYSTEM_FONTS=ON -DLUNASVG_BUILD_EXAMPLES=OFF ${_regfx_policy_arg})
 
 if (REGFX_GPU_VULKAN AND NOT APPLE)
     auib_import(VulkanHeaders https://github.com/KhronosGroup/Vulkan-Headers
-            VERSION v1.4.315
+            VERSION v1.4.315 ${_regfx_private}
             CMAKE_ARGS -DVULKAN_HEADERS_ENABLE_TESTS=OFF -DVULKAN_HEADERS_ENABLE_MODULE=OFF ${_regfx_policy_arg})
 endif ()
 
@@ -100,13 +107,13 @@ if (REGFX_COMPILER)
             CMAKE_ARGS -DSPIRV_HEADERS_ENABLE_TESTS=OFF ${_regfx_policy_arg})
     auib_import(SPIRV-Tools-opt https://github.com/KhronosGroup/SPIRV-Tools
             VERSION 925b0bd1eeb3ea1ceb18e2bb5929575b0cfb3f67
-            LINK STATIC
+            LINK STATIC ${_regfx_private}
             CMAKE_ARGS -DSPIRV-Headers_SOURCE_DIR=${SPIRV-Headers_ROOT} -DSPIRV_SKIP_TESTS=ON
                        -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_WERROR=OFF -DSPIRV_TOOLS_BUILD_STATIC=ON
                        ${_regfx_policy_arg})
     auib_import(spirv_cross_core https://github.com/KhronosGroup/SPIRV-Cross
             VERSION b26ac3fa8bcfe76c361b56e3284b5276b23453ce
-            LINK STATIC
+            LINK STATIC ${_regfx_private}
             CMAKE_ARGS -DSPIRV_CROSS_CLI=OFF -DSPIRV_CROSS_ENABLE_TESTS=OFF -DSPIRV_CROSS_SHARED=OFF
                        -DSPIRV_CROSS_ENABLE_C_API=OFF -DSPIRV_CROSS_ENABLE_UTIL=OFF
                        -DSPIRV_CROSS_ENABLE_REFLECT=OFF -DSPIRV_CROSS_ENABLE_CPP=OFF ${_regfx_policy_arg})
