@@ -12,11 +12,28 @@ set(_regfx_third_party "${CMAKE_CURRENT_LIST_DIR}/../third_party")
 # FreeType and HarfBuzz are installed packages: HarfBuzz links the bundled FreeType, and is built
 # without it when FreeType is external.
 if (NOT REGFX_EXTERNAL_FREETYPE)
+    # libpng: the color emoji of bitmap fonts (CBDT, sbix) are PNG. The same versions as AUI's, so a static regfx and
+    # AUI share one copy of each.
+    unset(_regfx_zlib_args)
+    if (EMSCRIPTEN)
+        # the functable stubs of runtime CPU detection produce a wasm that wasm-opt fails to parse
+        set(_regfx_zlib_args -DWITH_RUNTIME_CPU_DETECTION=OFF)
+    endif ()
+    auib_import(ZLIB https://github.com/aui-framework/zlib-ng
+            VERSION b583a325937227d7834ae541cf88c1f273da113e
+            LINK STATIC
+            CMAKE_ARGS ${_regfx_zlib_args} ${_regfx_policy_arg})
+    auib_import(PNG https://github.com/pnggroup/libpng
+            VERSION v1.6.59
+            LINK STATIC
+            CMAKE_ARGS -DPNG_SHARED=OFF -DPNG_STATIC=ON -DPNG_FRAMEWORK=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF
+                       ${_regfx_policy_arg})
+    # FT_DISABLE_ZLIB: FreeType's own zlib for gzip-compressed fonts, libpng links the one above
     auib_import(freetype https://gitlab.freedesktop.org/freetype/freetype.git
             VERSION VER-2-13-3
             LINK STATIC
             PATCHES "${_regfx_third_party}/freetype.patch"
-            CMAKE_ARGS -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_PNG=ON
+            CMAKE_ARGS -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_REQUIRE_PNG=ON
                        -DFT_DISABLE_BROTLI=ON ${_regfx_policy_arg})
 endif ()
 
