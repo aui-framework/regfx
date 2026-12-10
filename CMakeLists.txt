@@ -105,6 +105,7 @@ target_sources(regfx PRIVATE
         src/svg_paths.hpp
         src/core.cpp
         src/font_data.cpp
+        src/colr_paint.cpp
         src/ftmgr.cpp
         src/ftmgr_internal.hpp
         src/headeronly.cpp

@@ -27,11 +27,31 @@ function(regfx_add_test name label)
     set_tests_properties(${name} PROPERTIES LABELS "${label}")
 endfunction()
 
+# FreeType and HarfBuzz as regfx links them, for tests that use them directly.
+function(regfx_link_font_libraries name)
+    if (REGFX_EXTERNAL_FREETYPE)
+        target_link_libraries(${name} PRIVATE external::freetype)
+    else ()
+        target_link_libraries(${name} PRIVATE freetype)
+    endif ()
+    if (REGFX_EXTERNAL_HARFBUZZ)
+        target_link_libraries(${name} PRIVATE external::harfbuzz)
+    else ()
+        target_link_libraries(${name} PRIVATE harfbuzz::harfbuzz)
+    endif ()
+endfunction()
+
 # --- unit: CPU only -------------------------------------------------------------------------
 
 regfx_add_test_executable(regfx_text_test unit/text_test.cpp)
 target_link_libraries(regfx_text_test PRIVATE regfx)
 regfx_add_test(regfx_text_test unit COMMAND regfx_text_test)
+
+# COLR color glyphs (v0 and v1) against pixels of HarfBuzz's cairo renderer.
+regfx_add_test_executable(regfx_colr_test unit/colr_test.cpp)
+target_link_libraries(regfx_colr_test PRIVATE regfx)
+regfx_link_font_libraries(regfx_colr_test)
+regfx_add_test(regfx_colr_test unit COMMAND regfx_colr_test "${REGFX_TESTS_DIR}/assets")
 
 # The glyph / drawable atlas on a device that keeps its textures in memory.
 regfx_add_test_executable(regfx_atlas_test unit/atlas_test.cpp)
@@ -141,6 +161,14 @@ if (REGFX_GPU_OPENGL AND UNIX AND NOT APPLE AND NOT EMSCRIPTEN AND NOT ANDROID)
         target_link_libraries(regfx_hud_slots_batching PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
         target_compile_definitions(regfx_hud_slots_batching PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
         regfx_add_test(regfx_hud_slots_batching gpu COMMAND regfx_hud_slots_batching)
+
+        # COLR color glyphs through Canvas::drawGlyphs and the color glyph atlas.
+        regfx_add_test_executable(regfx_colr_text gpu/colr_text.cpp)
+        target_include_directories(regfx_colr_text PRIVATE "${REGFX_TEST_EGL_INCLUDE_DIR}")
+        target_link_libraries(regfx_colr_text PRIVATE regfx "${REGFX_TEST_EGL_LIBRARY}")
+        regfx_link_font_libraries(regfx_colr_text)
+        target_compile_definitions(regfx_colr_text PRIVATE REGFX_PREBUILT_DIR="${REGFX_PREBUILT_DIR}")
+        regfx_add_test(regfx_colr_text gpu COMMAND regfx_colr_text "${REGFX_TESTS_DIR}/assets")
 
         # The gamut mapping of the video renderer: BT.2020 patches to an sRGB target.
         if (REGFX_VIDEO)

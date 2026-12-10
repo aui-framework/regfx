@@ -276,7 +276,8 @@ public:
   void drawText(const Paint& paint, const Font& font, const Point& pos, std::u32string_view text);
 
   /// Draws positioned glyphs (by glyph index) of one font. Positions are baseline origins
-  /// relative to `origin`. Color glyphs (emoji) keep their own colors and only use paint alpha.
+  /// relative to `origin`. Color glyphs (emoji) keep their own colors and only use paint alpha;
+  /// COLR glyphs that paint with the text color take paint.color for it.
   void drawGlyphs(const Paint& paint, const Font& font, Point origin,
                   std::span<const uint32_t> glyphs, std::span<const Point> positions);
 

@@ -718,14 +718,20 @@ auto ContextPrivate::createObjects(Resources resources, ErrorCallback error_call
   const ByteView quad_verts = bytesOf(POSITIVE_QUAD_VERTS);
   const ByteView quad_inds = bytesOf(POSITIVE_QUAD_INDS);
 
+  // two buffers: WebGL does not let a buffer hold both vertices and indices
   BufferDesc desc;
-  desc.size = quad_verts.size() + quad_inds.size();
-  desc.usage = RG_BUFFER_USAGE_VERTEX | RG_BUFFER_USAGE_INDEX;
+  desc.size = quad_verts.size();
+  desc.usage = RG_BUFFER_USAGE_VERTEX;
   if (auto buffer = device->createBuffer(std::move(desc))) {
     buffer->copyHostBuffer(0, quad_verts);
-    buffer->copyHostBuffer(quad_verts.size(), quad_inds);
     positive_quad_verts = BufferView {buffer, Range {0, quad_verts.size()}};
-    positive_quad_inds = BufferView {buffer, Range {quad_verts.size(), quad_inds.size()}};
+  }
+  BufferDesc index_desc;
+  index_desc.size = quad_inds.size();
+  index_desc.usage = RG_BUFFER_USAGE_INDEX;
+  if (auto buffer = device->createBuffer(std::move(index_desc))) {
+    buffer->copyHostBuffer(0, quad_inds);
+    positive_quad_inds = BufferView {buffer, Range {0, quad_inds.size()}};
   }
 
   TextureDesc dummy_desc;
@@ -746,7 +752,7 @@ auto ContextPrivate::createObjects(Resources resources, ErrorCallback error_call
 
   return font_alpha && sdf_color &&
          sdf_texture && image && shadow && fx_blur && fx_morph &&
-         fx_effect && positive_quad_verts.buffer && dummy_texture &&
+         fx_effect && positive_quad_verts.buffer && positive_quad_inds.buffer && dummy_texture &&
          simple_edge_mask;
 }
 

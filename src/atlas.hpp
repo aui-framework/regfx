@@ -316,7 +316,7 @@ private:
 
   /// The room of one entry. It is never moved or resized: an entry that takes the room of
   /// another one is at most as large.
-  struct Slot {
+  struct alignas(8) Slot {
     uint64_t item_id = 0;
     /// Unique among every assignment of every slot of the atlas. 0: never assigned.
     uint32_t generation = 0;

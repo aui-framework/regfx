@@ -240,6 +240,9 @@ void FtTypeface::readInfo() {
 
   // ---- color ----
   color = FT_HAS_COLOR(ft_face);
+  if (hb_face_t* colr_face = hbFace()) {
+    has_colr = hb_ot_color_has_layers(colr_face) || hb_ot_color_has_paint(colr_face);
+  }
   if (!color) {
     hb_face_t* face = hbFace();
     color = face && (hb_ot_color_has_layers(face) || hb_ot_color_has_png(face) ||
@@ -364,7 +367,7 @@ static auto LoadFlags(FT_Face face, FontMode mode, FontHinting hinting) -> FT_In
   return hint_flags | FT_LOAD_NO_BITMAP | FT_LOAD_IGNORE_GLOBAL_ADVANCE_WIDTH;
 }
 
-auto FtTypeface::requireFont(const Font& font_opts, FontMode mode, float scale) -> FtFont& {
+auto FtTypeface::requireFont(const Font& font_opts, FontMode mode, float scale, hb_color_t foreground) -> FtFont& {
   RG_TRACE_SCOPE("regfx::FtTypeface::requireFont");
   const bool outlines = mode == FontMode::Path;
   const float size = outlines ? font_opts.size : font_opts.size * scale;
@@ -373,10 +376,12 @@ auto FtTypeface::requireFont(const Font& font_opts, FontMode mode, float scale) 
   const FontHinting hinting = outlines || mode == FontMode::Color ? FontHinting::None : font_opts.hinting;
   // Follows the logical size, not the raster size: zooming must not change the design.
   const float opsz = autoOpticalSize(font_opts.axes, font_opts.size);
+  // Only COLR glyphs depend on the text color.
+  if (mode != FontMode::Color || !has_colr) foreground = COLR_DEFAULT_FOREGROUND;
   ++use_clock;
   // Compared field by field: a FontKey would copy the axes for every glyph of a run.
   if (last_font && last_key->size == key_size && last_key->mode == mode && last_key->hinting == hinting &&
-      last_key->opsz == opsz && last_key->embolden == font_opts.embolden && last_key->skew_x == font_opts.skew_x &&
+      last_key->opsz == opsz && last_key->foreground == foreground && last_key->embolden == font_opts.embolden && last_key->skew_x == font_opts.skew_x &&
       last_key->axes == font_opts.axes) {
     last_font->last_use = use_clock;
     return *last_font;
@@ -388,6 +393,7 @@ auto FtTypeface::requireFont(const Font& font_opts, FontMode mode, float scale) 
   font_key.embolden = font_opts.embolden;
   font_key.skew_x = font_opts.skew_x;
   font_key.opsz = opsz;
+  font_key.foreground = foreground;
   font_key.axes = font_opts.axes;
   if (auto it = fonts.find(font_key); it != fonts.end()) {
     last_key = &it->first;
@@ -410,6 +416,7 @@ auto FtTypeface::requireFont(const Font& font_opts, FontMode mode, float scale) 
   font.embolden = font_opts.embolden;
   font.skew_x = font_opts.skew_x;
   font.opsz = opsz;
+  font.foreground = foreground;
   font.axes = emplaced->first.axes;
   if (outlines) return font; // outlines are loaded unscaled: no FT_Size
 
@@ -417,6 +424,65 @@ auto FtTypeface::requireFont(const Font& font_opts, FontMode mode, float scale) 
   font.ft_size = NewRasterSize(ft_face, font.size, font.bitmap_scale);
   font.load_flags = LoadFlags(ft_face, mode, hinting);
   return font;
+}
+
+auto FtTypeface::paintFont(const FtFont& font) -> hb_font_t* {
+  if (font.paint_font) return font.paint_font;
+  hb_face_t* face = hbFace();
+  if (!face) return nullptr;
+  hb_font_t* paint_font = hb_font_create(face);
+  const int scale = static_cast<int>(std::lround(font.size * COLR_UNITS_PER_PIXEL));
+  hb_font_set_scale(paint_font, scale, scale);
+  if (!variation_axes.empty()) {
+    // The same coordinates applyVariations gives FreeType: base axes, then the font's own, then
+    // the automatic optical size.
+    std::vector<hb_variation_t> variations;
+    variations.reserve(base_axes.size() + font.axes.size() + 1);
+    if (font.opsz > 0.0f) {
+      variations.push_back({OPSZ, font.opsz});
+    }
+    for (const auto& [tag, value] : base_axes) {
+      variations.push_back({tag, value});
+    }
+    for (const auto& [tag, value] : font.axes) {
+      variations.push_back({tag, value});
+    }
+    if (!variations.empty()) {
+      hb_font_set_variations(paint_font, variations.data(), static_cast<unsigned int>(variations.size()));
+    }
+  }
+  if (font.embolden) {
+    // As the text layout (ShapingFont) and FT_GlyphSlot_Embolden: 1/24 em.
+    hb_font_set_synthetic_bold(paint_font, 1.0f / 24.0f, 1.0f / 24.0f, false);
+  }
+  if (font.skew_x != 0.0f) {
+    hb_font_set_synthetic_slant(paint_font, font.skew_x);
+  }
+  hb_font_make_immutable(paint_font);
+  font.paint_font = paint_font;
+  return paint_font;
+}
+
+auto FtTypeface::colrGlyph(const FtFont& font, uint32_t glyph_id) -> uint8_t {
+  if (!has_colr) return 0;
+  if (auto it = colr_glyphs.find(glyph_id); it != colr_glyphs.end()) return it->second;
+  uint8_t flags = 0;
+  if (HasColrGlyph(hbFace(), glyph_id)) {
+    flags = COLR_GLYPH;
+    // Which palette entries are used does not change with the variations: any instance tells.
+    if (hb_font_t* paint_font = paintFont(font); paint_font && ColrUsesForeground(paint_font, glyph_id)) {
+      flags |= COLR_FOREGROUND;
+    }
+  }
+  colr_glyphs.emplace(glyph_id, flags);
+  return flags;
+}
+
+auto ColrForeground(const Color& color) -> hb_color_t {
+  const auto channel = [](float v) {
+    return static_cast<uint8_t>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f));
+  };
+  return HB_COLOR(channel(color.b), channel(color.g), channel(color.r), 255);
 }
 
 namespace {
@@ -643,7 +709,8 @@ auto OwnedFontData(std::shared_ptr<const std::vector<uint8_t>> bytes) -> FontDat
 
 } // namespace
 
-GlyphRunSource::GlyphRunSource(FontManager& manager, const Font& font_opts, float scale) {
+GlyphRunSource::GlyphRunSource(FontManager& manager, const Font& font_opts, float scale, hb_color_t foreground)
+    : font_opts(&font_opts), scale(scale), foreground(foreground) {
   auto* face = AsFtTypeface(font_opts.face.get());
   if (!face || !face->ft_face) return;
   mgr = manager.pimpl;
@@ -664,6 +731,14 @@ GlyphRunSource::GlyphRunSource(const Font& font_opts) {
 
 auto GlyphRunSource::glyph(uint32_t glyph_id, uint8_t step_x, uint8_t step_y) const -> const Glyph& {
   const auto subpixel = static_cast<uint8_t>((subpixel_x ? step_x : 0) | ((subpixel_y ? step_y : 0) << 2));
+  if (foreground != COLR_DEFAULT_FOREGROUND && font->mode == FontMode::Color && typeface->has_colr &&
+      (typeface->colrGlyph(*font, glyph_id) & FtTypeface::COLR_FOREGROUND)) {
+    if (!foreground_font) {
+      // `font` stays: it was the last one used, so this requireFont cannot evict it.
+      foreground_font = &typeface->requireFont(*font_opts, font->mode, scale, foreground);
+    }
+    return mgr->renderGlyph(typeface, *foreground_font, glyph_id, subpixel);
+  }
   return mgr->renderGlyph(typeface, *font, glyph_id, subpixel);
 }
 
@@ -817,6 +892,32 @@ auto FontManagerPrivate::renderGlyph(FtTypeface* typeface, FtFont& font, uint32_
 auto FontManagerPrivate::rasterize(FtTypeface* typeface, const FtFont& font, GlyphKey key, uint64_t item_id, Glyph& glyph) -> bool {
   if (!font.ft_size || FT_Activate_Size(font.ft_size) != 0) return true;
   typeface->applyVariations(font.axes, font.opsz);
+
+  if (font.mode == FontMode::Color && typeface->has_colr && (typeface->colrGlyph(font, key.glyph_id) & FtTypeface::COLR_GLYPH)) {
+    if (hb_font_t* paint_font = typeface->paintFont(font)) {
+      ColrImage image;
+      // Too large for the atlas: FreeType's fallback (layers or the plain outline) below.
+      if (RenderColrGlyph(library->ft_library, paint_font, key.glyph_id, font.foreground, Atlas::ATLAS_WIDTH - 2, image)) {
+        glyph.advance_x = static_cast<float>(hb_font_get_glyph_h_advance(paint_font, key.glyph_id)) /
+                          static_cast<float>(COLR_UNITS_PER_PIXEL);
+        glyph.bearing_x = static_cast<float>(image.left);
+        glyph.bearing_y = static_cast<float>(image.top);
+        if (image.width == 0 || image.height == 0) return true; // paints nothing
+        const AtlasBitmap pixels {image.rgba.data(), image.width, image.height, image.width * 4};
+        const std::optional<AtlasEntry> entry = color_atlas.addEntry(pixels, item_id, current_frame);
+        if (!entry) return false;
+        glyph.atlas_mode = AtlasMode::ColorBitmap;
+        glyph.is_color = true;
+        glyph.atlas_page = entry->page;
+        glyph.atlas_slot = entry->slot;
+        glyph.atlas_generation = entry->generation;
+        glyph.uv = entry->uv;
+        glyph.width = static_cast<float>(image.width);
+        glyph.height = static_cast<float>(image.height);
+        return true;
+      }
+    }
+  }
 
   const FT_Face face = typeface->ft_face;
   // The subpixel offset goes into the outline, in 26.6 units; FreeType's y axis points up.

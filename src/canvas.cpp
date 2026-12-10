@@ -5450,7 +5450,8 @@ void drawGlyphsImpl(CanvasPrivate* canvas, const Paint& paint, const Font& font,
     return pixel;
   };
   // The sized font instance is the same for the whole run: look it up once.
-  const GlyphRunSource source(*font_mgr, font, scale);
+  // COLR glyphs that ask for the text color get the paint's (its alpha tints the whole glyph).
+  const GlyphRunSource source(*font_mgr, font, scale, ColrForeground(paint.color));
   if (!source) return;
   // A gradient paints every glyph's own box, so its glyphs stay commands of their own.
   const auto* gradient = std::get_if<Gradient>(&paint.color_source.fill);

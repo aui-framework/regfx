@@ -23,7 +23,9 @@ enum class FontMode : uint8_t {
   /// Subpixel *positioning*: grayscale glyph bitmaps shifted in quarter-pixel steps. This is
   /// what Grayscale does as well, so the two render identically (no LCD / per-channel output).
   Subpixel = 1,
-  /// Used for rendering color fonts, such as emoji or glyphs with embedded images
+  /// Used for rendering color fonts, such as emoji or glyphs with embedded images. COLR glyphs
+  /// (v0 layers and the v1 paint graph: gradients, transforms, clips, composite modes,
+  /// variations) are rendered by regfx itself, bitmaps (CBDT, sbix) by FreeType.
   Color = 2,
   /// Experimental: glyph outlines go through the path renderer (Canvas::drawPath) instead of the
   /// glyph atlas. Resolution independent: any transform, no atlas memory.
@@ -257,7 +259,8 @@ public:
   /// (the glyph is rendered at the nearest of RG_FONT_SUBPIXEL_STEPS positions per axis; hinted
   /// fonts only take the x offset), `scale` the device scale: the bitmap is made for
   /// font.size * scale while variations, synthetic bold and metrics stay those of font.size.
-  /// Glyphs are always filled: Canvas strokes text through getGlyphPath.
+  /// Glyphs are always filled: Canvas strokes text through getGlyphPath. COLR glyphs that paint
+  /// with the text color get black here; Canvas renders them with the color of the paint.
   auto getGlyph(const Font& font, char32_t codepoint, Point offset = {}, float scale = 1.0f) -> Glyph;
 
   /// Same for a glyph index of the font (shaping output).

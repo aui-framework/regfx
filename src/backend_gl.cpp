@@ -406,6 +406,8 @@ reinterpret_cast<decltype(proc_ivar.function)>(fn_ptr); \
     return !is_es || norm16;
   }
 
+  auto canLabel() const -> bool { return ObjectLabel || ObjectLabelKHR; }
+
   void setObjectLabel(GLenum identifier, GLuint name, std::string_view label) const {
     if (ObjectLabel) {
       ObjectLabel(identifier, name, label.size(), label.data());
@@ -2398,7 +2400,8 @@ auto GLDevice::createBuffer(BufferDesc desc) -> Arc<Buffer> {
   if (!gl_buffer) {
     return nullptr;
   }
-  if (!desc.label.empty()) {
+  // The first binding decides in WebGL what the buffer may hold: don't bind just to set a label that nobody takes.
+  if (!desc.label.empty() && gl.canLabel()) {
     gl.BindBuffer(GL_ARRAY_BUFFER, gl_buffer);
     gl.setObjectLabel(GL_BUFFER, gl_buffer, desc.label);
     gl.BindBuffer(GL_ARRAY_BUFFER, 0);

@@ -13,6 +13,8 @@
 
 #include <hb.h>
 
+#include <colr_paint.hpp>
+
 #include <flat_map.hpp>
 #include <util.hpp>
 
@@ -52,6 +54,8 @@ public:
   float skew_x = 0.0f;
   /// Automatic optical size (FtTypeface::autoOpticalSize), 0 when it does not apply.
   float opsz = 0.0f;
+  /// Text color COLR glyphs that use it are rendered with (BGRA, see FtFont::foreground).
+  hb_color_t foreground = COLR_DEFAULT_FOREGROUND;
   FontAxes axes;
 
   auto operator==(const FontKey&) const noexcept -> bool = default;
@@ -66,6 +70,7 @@ struct FontKeyHash {
     hashCombine(seed, std::hash<bool>{}(key.embolden));
     hashCombine(seed, std::hash<float>{}(key.skew_x));
     hashCombine(seed, std::hash<float>{}(key.opsz));
+    hashCombine(seed, std::hash<uint32_t>{}(key.foreground));
     for (const auto& [tag, value] : key.axes) {
       hashCombine(seed, std::hash<AxisTag>{}(tag));
       hashCombine(seed, std::hash<float>{}(value));
@@ -104,6 +109,13 @@ struct FtFont {
   float skew_x = 0.0f;
   /// Automatic optical size, 0 when it does not apply (see FtTypeface::autoOpticalSize).
   float opsz = 0.0f;
+  /// FontMode::Color: the text color COLR glyphs are painted with. Only glyphs that use it
+  /// (FtTypeface::colrGlyph) are asked of an instance with another color than the default, so
+  /// the rest are rendered once whatever color the text has.
+  hb_color_t foreground = COLR_DEFAULT_FOREGROUND;
+  /// FontMode::Color with COLR data: the HarfBuzz font the paint graph is read through, scaled
+  /// to COLR_UNITS_PER_PIXEL units a pixel of `size`, with the variations, bold and slant.
+  mutable hb_font_t* paint_font = nullptr;
   FontAxes axes;
   /// A glyph, and the FontManagerPrivate::glyph_stamp at which it was last found in its atlas:
   /// until the stamp changes its room is kept (see Atlas::touchEntry), so it is not checked again.
@@ -120,6 +132,9 @@ struct FtFont {
   auto operator=(const FtFont&) -> FtFont& = delete;
 
   ~FtFont() {
+    if (paint_font) {
+      hb_font_destroy(paint_font);
+    }
     if (ft_size) {
       FT_Done_Size(ft_size);
     }
@@ -145,6 +160,11 @@ public:
   std::vector<std::string> family_aliases;
   FontStyle style;
   bool color = false;
+  /// Has a COLR table (v0 layers or a v1 paint graph): its color glyphs go through
+  /// RenderColrGlyph instead of FreeType.
+  bool has_colr = false;
+  /// COLR glyphs seen so far: ColrGlyph flags by glyph id.
+  std::unordered_map<uint32_t, uint8_t> colr_glyphs;
   std::vector<VariationAxisInfo> variation_axes;
   /// Axes requested at load time, applied under the per-Font axes.
   FontAxes base_axes;
@@ -169,7 +189,18 @@ public:
   /// Sized instance for font_opts at font_opts.size * scale (see FontManager::getGlyphById).
   /// `mode` replaces font_opts.mode; FontMode::Path instances hold outlines and ignore `scale`.
   /// The reference stays valid until the next requireFont() on this typeface.
-  auto requireFont(const Font& font_opts, FontMode mode, float scale = 1.0f) -> FtFont&;
+  /// `foreground` is the text color COLR glyphs are rendered with (FontMode::Color only).
+  auto requireFont(const Font& font_opts, FontMode mode, float scale = 1.0f,
+                   hb_color_t foreground = COLR_DEFAULT_FOREGROUND) -> FtFont&;
+
+  enum ColrGlyph : uint8_t {
+    COLR_GLYPH = 1,      ///< has COLR data
+    COLR_FOREGROUND = 2, ///< paints with the text color
+  };
+  /// ColrGlyph flags of a glyph (0 for a face without COLR), read through `font`'s paint font.
+  auto colrGlyph(const FtFont& font, uint32_t glyph_id) -> uint8_t;
+  /// FtFont::paint_font, made on first use.
+  auto paintFont(const FtFont& font) -> hb_font_t*;
   /// Outline of a glyph for a FontMode::Path instance (cached in it); nullptr if the face has
   /// no outlines.
   auto glyphPath(FtFont& font, uint32_t glyph_id) -> const Path*;
@@ -203,6 +234,10 @@ public:
 };
 
 auto AsFtTypeface(const Typeface* typeface) -> FtTypeface*;
+
+/// The text color of a paint as COLR glyphs take it: sRGB, opaque (the alpha of the paint is
+/// applied to the whole glyph when it is drawn).
+auto ColrForeground(const Color& color) -> hb_color_t;
 
 /// What the rest of regfx needs of a FontManager beyond its public interface.
 class FontManagerInternal {
@@ -247,10 +282,18 @@ class GlyphRunSource {
   FtFont* font = nullptr;
   bool subpixel_x = false;
   bool subpixel_y = false;
+  /// COLR glyphs that use the text color come from an instance for `foreground`, made when the
+  /// first of them is asked for (font_opts must outlive the source).
+  const Font* font_opts = nullptr;
+  float scale = 1.0f;
+  hb_color_t foreground = COLR_DEFAULT_FOREGROUND;
+  mutable FtFont* foreground_font = nullptr;
 
 public:
-  /// Atlas glyphs at font.size * scale (as FontManager::getGlyphById).
-  GlyphRunSource(FontManager& manager, const Font& font_opts, float scale);
+  /// Atlas glyphs at font.size * scale (as FontManager::getGlyphById). `foreground` is the text
+  /// color COLR glyphs paint with where they ask for it (BGRA, see ColrForeground).
+  GlyphRunSource(FontManager& manager, const Font& font_opts, float scale,
+                 hb_color_t foreground = COLR_DEFAULT_FOREGROUND);
   /// Outlines (as GetGlyphOutline).
   explicit GlyphRunSource(const Font& font_opts);
 

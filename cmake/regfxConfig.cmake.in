@@ -11,14 +11,15 @@ include(CMakeFindDependencyMacro)
 
 if("@REGFX_LIB_TYPE@" STREQUAL "STATIC_LIBRARY")
     find_dependency(lunasvg CONFIG)
-    find_dependency(SheenBidi CONFIG)
+    # HINTS: where this build of regfx got the dependency; the application's own <name>_DIR comes first
+    find_dependency(SheenBidi CONFIG HINTS "@SheenBidi_DIR@" NO_CMAKE_FIND_ROOT_PATH)
     # Bundled FreeType / HarfBuzz are installed packages of their own; HarfBuzz links the
     # `freetype` target, so FreeType goes first.
     if(NOT @REGFX_EXTERNAL_FREETYPE@)
         find_dependency(freetype CONFIG)
     endif()
     if(NOT @REGFX_EXTERNAL_HARFBUZZ@)
-        find_dependency(harfbuzz CONFIG)
+        find_dependency(harfbuzz CONFIG HINTS "@harfbuzz_DIR@" NO_CMAKE_FIND_ROOT_PATH)
     endif()
 endif()
 if("@REGFX_ENABLE_TRACY@" AND "@REGFX_LIB_TYPE@" STREQUAL "STATIC_LIBRARY" AND NOT TARGET Tracy::TracyClient)
