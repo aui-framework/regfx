@@ -786,6 +786,15 @@ public:
   mutable GLuint vao_index_buffer = 0;
   mutable uint64_t vao_generation = ~uint64_t(0);
   mutable bool vao_formats_set = false;
+  // What the VAO's attribute locations are up to without vertex attribute bindings (pre-GL4.3): which are enabled
+  // and which divisor each has. The VAO keeps that state, and nothing outside this class binds this VAO, so it can
+  // be cached under vao_generation. Most rebinds repeat the same enables/divisors, which the driver pays for.
+  mutable uint32_t vao_enabled_mask = 0;
+  mutable std::array<int8_t, 16> vao_divisor = [] {
+    std::array<int8_t, 16> a {};
+    a.fill(-1);
+    return a;
+  }();
 
   explicit GLRenderProgram() {}
 
@@ -892,22 +901,28 @@ public:
     gl.VertexBindingDivisor(1, 1);
   }
 
-  static void bindVertexAttributes(const GLProcTable& gl, std::span<const VertexAttribute> attributes, VertexBinding binding, size_t stride, size_t buffer_offset) {
+  void bindVertexAttributes(const GLProcTable& gl, std::span<const VertexAttribute> attributes, VertexBinding binding, size_t stride, size_t buffer_offset) const {
     for (const VertexAttribute& attr : attributes) {
       if (attr.binding != binding) continue;
       GLint size;
       GLenum type;
       if (!attributeType(attr.format, size, type)) continue;
-      gl.EnableVertexAttribArray(attr.location);
+      const uint32_t mask = uint32_t(1) << attr.location;
+      if (attr.location < 32 && (vao_enabled_mask & mask) == 0) {
+        gl.EnableVertexAttribArray(attr.location);
+        vao_enabled_mask |= mask;
+      }
       if (type == GL_INT || type == GL_UNSIGNED_INT) {
         gl.VertexAttribIPointer(attr.location, size, type, stride, reinterpret_cast<void*>(attr.offset + buffer_offset));
       } else {
         gl.VertexAttribPointer(attr.location, size, type, attr.normalized, stride, reinterpret_cast<void*>(attr.offset + buffer_offset));
       }
-      if (binding == VertexBinding::Instance) {
-        gl.VertexAttribDivisor(attr.location, 1);
-      } else {
-        gl.VertexAttribDivisor(attr.location, 0);
+      const int8_t divisor = binding == VertexBinding::Instance ? 1 : 0;
+      if (attr.location < 16 && vao_divisor[attr.location] != divisor) {
+        gl.VertexAttribDivisor(attr.location, divisor);
+        vao_divisor[attr.location] = divisor;
+      } else if (attr.location >= 16) {
+        gl.VertexAttribDivisor(attr.location, divisor);
       }
     }
   }
@@ -928,6 +943,8 @@ public:
       vao_vertex_buffer = 0;
       vao_instance_buffer = 0;
       vao_index_buffer = 0;
+      vao_enabled_mask = 0;
+      vao_divisor.fill(-1);
     }
     const bool bindings = gl.hasVertexBindings();
     if (bindings && !vao_formats_set) {
