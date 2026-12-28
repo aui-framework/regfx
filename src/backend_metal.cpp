@@ -16,7 +16,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <format>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -878,7 +877,7 @@ public:
   /// Inside a MetalAutoreleasePool.
   auto createLibrary(ByteView code, std::string_view label, const ErrorCallback& callback) -> MTL::Library* {
     if (!device || code.empty()) {
-      report(callback, std::format("Failed to create Metal library of '{}': no shader code", label));
+      report(callback, regfx::format("Failed to create Metal library of '{}': no shader code", label));
       return nullptr;
     }
     // The default destructor makes the data a copy: the library does not outlive `code`.
@@ -887,7 +886,7 @@ public:
     MTL::Library* library = device->newLibrary(data, &error);
     dispatch_release(data);
     if (!library) {
-      report(callback, std::format("Failed to create Metal library of '{}': {}", label, describeNSError(error)));
+      report(callback, regfx::format("Failed to create Metal library of '{}': {}", label, describeNSError(error)));
     }
     return library;
   }
@@ -901,7 +900,7 @@ public:
     MTL::Function* function = library->newFunction(toNSString(entrypoint));
     library->release();
     if (!function) {
-      report(callback, std::format("Failed to find {} function '{}' of '{}'", stage, entrypoint, label));
+      report(callback, regfx::format("Failed to find {} function '{}' of '{}'", stage, entrypoint, label));
     }
     return function;
   }
@@ -1323,7 +1322,7 @@ auto MetalDevice::createRenderProgram(RenderProgramDesc desc, ErrorCallback erro
     } else if (binding.type == BindingType::UniformBuffer) {
       // The slots from METAL_GEOMETRY_BUFFER_INDEX on are the vertex data's.
       if (binding.binding >= METAL_GEOMETRY_BUFFER_INDEX) {
-        MetalDevicePrivate::report(error_callback, std::format("Uniform binding {} of '{}' is out of range (the Metal backend takes 0..{})",
+        MetalDevicePrivate::report(error_callback, regfx::format("Uniform binding {} of '{}' is out of range (the Metal backend takes 0..{})",
                                                                binding.binding, desc.label, METAL_GEOMETRY_BUFFER_INDEX - 1));
         return nullptr;
       }

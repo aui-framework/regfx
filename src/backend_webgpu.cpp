@@ -7,7 +7,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <format>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1218,7 +1217,7 @@ auto WebGPUDevicePrivate::checked(const ErrorCallback& callback, std::string_vie
   wait(signal->done, UINT64_MAX, future);
   if (!signal->done.load(std::memory_order_acquire)) return made;
   if (!signal->ok) {
-    report(callback, std::format("WebGPU: {} failed: {}", what, signal->message));
+    report(callback, regfx::format("WebGPU: {} failed: {}", what, signal->message));
     return false;
   }
   return made;
@@ -1786,7 +1785,7 @@ auto makeLayout(WGPUDevice device, std::span<const Binding> bindings, std::span<
   };
   for (const Binding& binding : bindings) {
     if (binding.binding >= MAX_BINDINGS) {
-      WebGPUDevicePrivate::report(callback, std::format("Binding {} of '{}' is out of range (the WebGPU backend takes 0..{})", binding.binding, label,
+      WebGPUDevicePrivate::report(callback, regfx::format("Binding {} of '{}' is out of range (the WebGPU backend takes 0..{})", binding.binding, label,
                                                         MAX_BINDINGS - 1));
       return false;
     }
@@ -1878,7 +1877,7 @@ auto makeLayout(WGPUDevice device, std::span<const Binding> bindings, std::span<
 
 auto WebGPUDevice::createRenderProgram(RenderProgramDesc desc, ErrorCallback error_callback) -> Arc<Program> {
   if (desc.vertex_code.empty() || desc.fragment_code.empty()) {
-    WebGPUDevicePrivate::report(error_callback, std::format("Program '{}' has no WGSL (no webgpu stage in its shader bundles)", desc.label));
+    WebGPUDevicePrivate::report(error_callback, regfx::format("Program '{}' has no WGSL (no webgpu stage in its shader bundles)", desc.label));
     return nullptr;
   }
   auto program = NewResource<WebGPUProgram>();
@@ -1887,7 +1886,7 @@ auto WebGPUDevice::createRenderProgram(RenderProgramDesc desc, ErrorCallback err
   program->vertex_entrypoint = desc.vertex_entrypoint.empty() ? "main" : desc.vertex_entrypoint;
   program->fragment_entrypoint = desc.fragment_entrypoint.empty() ? "main" : desc.fragment_entrypoint;
 
-  const bool ok = pimpl->checked(error_callback, std::format("the shaders of '{}'", desc.label), [&] {
+  const bool ok = pimpl->checked(error_callback, regfx::format("the shaders of '{}'", desc.label), [&] {
     program->vertex_module = createShaderModule(pimpl->device, desc.vertex_code, desc.label);
     program->fragment_module = createShaderModule(pimpl->device, desc.fragment_code, desc.label);
     const ByteView sources[] = {desc.vertex_code, desc.fragment_code};
@@ -1915,7 +1914,7 @@ auto WebGPUDevice::createRenderProgram(RenderProgramDesc desc, ErrorCallback err
 
 auto WebGPUDevice::createComputeProgram(ComputeProgramDesc desc, ErrorCallback error_callback) -> Arc<Program> {
   if (desc.compute_code.empty()) {
-    WebGPUDevicePrivate::report(error_callback, std::format("Program '{}' has no WGSL (no webgpu stage in its shader bundle)", desc.label));
+    WebGPUDevicePrivate::report(error_callback, regfx::format("Program '{}' has no WGSL (no webgpu stage in its shader bundle)", desc.label));
     return nullptr;
   }
   auto program = NewResource<WebGPUComputeProgram>();
@@ -1925,7 +1924,7 @@ auto WebGPUDevice::createComputeProgram(ComputeProgramDesc desc, ErrorCallback e
   for (Binding& binding : bindings) {
     binding.visibility = ShaderVisibility::COMPUTE;
   }
-  const bool ok = pimpl->checked(error_callback, std::format("the shader of '{}'", desc.label), [&] {
+  const bool ok = pimpl->checked(error_callback, regfx::format("the shader of '{}'", desc.label), [&] {
     program->module = createShaderModule(pimpl->device, desc.compute_code, desc.label);
     const ByteView sources[] = {desc.compute_code};
     return program->module && makeLayout(pimpl->device, bindings, sources, pimpl->float32_filterable, program->slots, program->dynamic_offset_count,

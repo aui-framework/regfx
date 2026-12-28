@@ -6,8 +6,9 @@
 
 #include <algorithm>
 #include <bit>
-#include <format>
 #include <utility>
+
+#include <util.hpp>
 
 namespace regfx {
 
@@ -236,7 +237,7 @@ public:
   /// reported.
   auto checkAllocated(VkResult result, std::string_view call, std::string_view what) const -> bool {
     if (result != NO_MEMORY_TYPE) return handle->check(result, call);
-    handle->report(std::format("No Vulkan memory type fits the {}", what));
+    handle->report(regfx::format("No Vulkan memory type fits the {}", what));
     return false;
   }
 

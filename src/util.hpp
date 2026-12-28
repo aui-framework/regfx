@@ -7,7 +7,11 @@
 #include <cstring>
 #include <cmath>
 #include <memory>
-#include <format>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#include <sstream>
+#include <string_view>
 #include <vector>
 #include <new>
 #include <ranges>
@@ -21,6 +25,35 @@
 #define RG_CHECK(expr) assert(expr)
 
 namespace regfx {
+
+// Apple's own macros for the iOS deployment target: `__IPHONE_OS_VERSION_MIN_REQUIRED` (from TargetConditionals.h)
+// on the older SDKs, the clang-predefined `__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__` on the newer ones (both
+// are the iOS Simulator's target there as well).
+#if defined(__APPLE__) && (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED < 160300 || \
+                           defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) && \
+                           __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ < 160300)
+// libc++'s <format> cannot be included when targeting iOS below 16.3 (its floating-point to_chars is unavailable
+// there). The call sites only use plain {} placeholders, so a minimal ostringstream-based substitution stands in.
+// They spell regfx::format: an unqualified call would find std::format by argument-dependent lookup as well, which
+// is as unavailable as its header.
+template<class... Args>
+inline auto format(std::string_view fmt, const Args&... args) -> std::string {
+  std::ostringstream out;
+  size_t pos = 0;
+  auto put = [&](const auto& arg) {
+    const size_t brace = fmt.find("{}", pos);
+    if (brace == std::string_view::npos) return;
+    out.write(fmt.data() + pos, static_cast<std::streamsize>(brace - pos));
+    out << arg;
+    pos = brace + 2;
+  };
+  (put(args), ...);
+  out.write(fmt.data() + pos, static_cast<std::streamsize>(fmt.size() - pos));
+  return out.str();
+}
+#else
+using std::format;
+#endif
 
 template<class T, typename... Args>
 inline auto New(Allocator& allocator, Args&&... args) -> T* {

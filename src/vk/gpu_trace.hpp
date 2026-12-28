@@ -7,11 +7,12 @@
 
 #include "api.hpp"
 
+#include <util.hpp>
+
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
-#include <format>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -190,7 +191,7 @@ private:
                     static_cast<double>(rows[i].second) / n);
       out += part;
     }
-    if (rows.size() > SHOWN) out += std::format(", +{} more", rows.size() - SHOWN);
+    if (rows.size() > SHOWN) out += regfx::format(", +{} more", rows.size() - SHOWN);
     return out;
   }
 

@@ -1999,7 +1999,7 @@ static auto checkShaderCompilation(const GLProcTable& gl, Allocator& allocator, 
       gl.GetShaderInfoLog(shader, log_length, nullptr, log.data());
 
       if (error_callback.proc) {
-        std::string message = std::format("{} shader compilation failed:\n{}", label, log.data());
+        std::string message = regfx::format("{} shader compilation failed:\n{}", label, log.data());
         error_callback.proc(error_callback.context, message);
       }
     }
@@ -2021,7 +2021,7 @@ static auto checkProgramLinking(const GLProcTable& gl, Allocator& allocator, GLu
       dynamic::Vector<char> log(log_length, allocator);
       gl.GetProgramInfoLog(program, log_length, nullptr, log.data());
       if (error_callback.proc) {
-        std::string message = std::format("Shader program '{}' linking failed:\n{}", label, log.data());
+        std::string message = regfx::format("Shader program '{}' linking failed:\n{}", label, log.data());
         error_callback.proc(error_callback.context, message);
       }
     }

@@ -8,10 +8,11 @@
 #include "caches.hpp"
 #include "gpu_trace.hpp"
 
+#include <util.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <format>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -260,7 +261,7 @@ struct VKHandle {
   /// and is told to the application.
   auto noteResult(VkResult result, std::string_view call) -> VkResult {
     if (result == VK_ERROR_DEVICE_LOST && !lost.exchange(true)) {
-      report(std::format("The Vulkan device was lost (reported by {}). Nothing is drawn until it is made anew.", call));
+      report(regfx::format("The Vulkan device was lost (reported by {}). Nothing is drawn until it is made anew.", call));
     }
     return result;
   }
@@ -272,7 +273,7 @@ struct VKHandle {
     const bool was_lost = lost;
     noteResult(result, call);
     if (!was_lost && result != VK_ERROR_DEVICE_LOST && (cb.proc || error_callback.proc)) {
-      report(std::format("Call {} failed: {}", call, static_cast<int>(result)), cb);
+      report(regfx::format("Call {} failed: {}", call, static_cast<int>(result)), cb);
     }
     return false;
   }

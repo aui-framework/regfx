@@ -3,6 +3,7 @@
 #include "command_buffer.hpp"
 
 #include <trace.hpp>
+#include <util.hpp>
 
 namespace regfx {
 
@@ -477,7 +478,7 @@ auto VKCommandBuffer::beginRenderPass(RenderPassDesc desc) -> RenderPassEncoder*
   if (trace) {
     // Before the transitions: what getting the targets ready costs is the pass's.
     const TextureDesc& target = color_texture->desc;
-    std::string key = std::format("{} {}x{} | {}", target.label.empty() ? (color_texture->is_swapchain_image ? "swapchain" : "?") : target.label,
+    std::string key = regfx::format("{} {}x{} | {}", target.label.empty() ? (color_texture->is_swapchain_image ? "swapchain" : "?") : target.label,
                                   target.size.width, target.size.height,
                                   desc.color_attachment.load_op == LoadOp::Clear ? "clear" : desc.color_attachment.load_op == LoadOp::Load ? "load" : "dont-care");
     if (color_texture1) key += " +color1";
