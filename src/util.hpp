@@ -10,8 +10,22 @@
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
+// Apple's own macros for the iOS deployment target: `__IPHONE_OS_VERSION_MIN_REQUIRED` (from TargetConditionals.h)
+// on the older SDKs, the clang-predefined `__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__` on the newer ones (both
+// are the iOS Simulator's target there as well).
+#if defined(__APPLE__) && (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED < 160300 || \
+                           defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) && \
+                           __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ < 160300)
+#define REGFX_FORMAT_FALLBACK
+#endif
+// On the fallback targets <format> of libc++ stays out (see regfx::format below); everywhere else it is included
+// here, because no standard library brings it in transitively (MSVC's does not).
+#if defined(REGFX_FORMAT_FALLBACK)
 #include <sstream>
 #include <string_view>
+#else
+#include <format>
+#endif
 #include <vector>
 #include <new>
 #include <ranges>
@@ -26,12 +40,7 @@
 
 namespace regfx {
 
-// Apple's own macros for the iOS deployment target: `__IPHONE_OS_VERSION_MIN_REQUIRED` (from TargetConditionals.h)
-// on the older SDKs, the clang-predefined `__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__` on the newer ones (both
-// are the iOS Simulator's target there as well).
-#if defined(__APPLE__) && (defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED < 160300 || \
-                           defined(__ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__) && \
-                           __ENVIRONMENT_IPHONE_OS_VERSION_MIN_REQUIRED__ < 160300)
+#if defined(REGFX_FORMAT_FALLBACK)
 // libc++'s <format> cannot be included when targeting iOS below 16.3 (its floating-point to_chars is unavailable
 // there). The call sites only use plain {} placeholders, so a minimal ostringstream-based substitution stands in.
 // They spell regfx::format: an unqualified call would find std::format by argument-dependent lookup as well, which
