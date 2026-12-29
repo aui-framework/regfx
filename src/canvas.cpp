@@ -4518,7 +4518,21 @@ public:
     cmd.reach_inset = reachInset(d.transform, d.rounding, part && inside);
     cmd.instance = inst;
 
-    if (isAdvancedBlendMode(d.blend) || isCoverageUnsafeBlendMode(d.blend)) {
+    // A full quad on pixel boundaries under scissor-only clips writes whole pixels only, and
+    // the fragment shader skips the edge coverage then (see addImageDraw): the fixed-function
+    // form of the Porter-Duff modes is exact on such a draw, so the destination copy adds
+    // nothing. That is every compositor present: one fullscreen draw straight into the target.
+    bool coverage_one = false;
+    if (isCoverageUnsafeBlendMode(d.blend) && part && inside) {
+      coverage_one = true;
+      for (const LogicalClipMask& clip_mask : currentClips()) {
+        if (clip_mask.op != ClipOp::Intersect || !clip_mask.scissor_only) {
+          coverage_one = false;
+          break;
+        }
+      }
+    }
+    if (isAdvancedBlendMode(d.blend) || (isCoverageUnsafeBlendMode(d.blend) && !coverage_one)) {
       // Destination read: copy what is under the draw, blend in the shader, write with Src.
       Layer* layer = current_state.layer;
       const fx::FRect region = layer && !layer->culled

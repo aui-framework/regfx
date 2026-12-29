@@ -1975,6 +1975,10 @@ auto GLDevice::wrapFramebuffer(GLuint gl_framebuffer, Ownership ownership, Size 
   texture->shared = pimpl->shared;
   texture->gl_framebuffer = gl_framebuffer;
   texture->desc.size = size;
+  // GLES cannot ask a framebuffer what its attachment is made of. The framebuffers this gets
+  // are the window's: 8-bit unorm everywhere the backend runs. Without a format the canvas
+  // makes its layers over the surface F16, and a present goes through a full-size F16 pair.
+  texture->desc.pixel_format = PixelFormat::R8G8B8A8Unorm;
   texture->desc.usage = RG_TEXTURE_USAGE_RENDER_TARGET;
   texture->ownership = ownership;
   return texture;
