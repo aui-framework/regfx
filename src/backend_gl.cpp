@@ -481,6 +481,7 @@ struct GLState {
   bool unpack_known = false; // rows of an upload are tightly packed
   GLuint program = UNKNOWN;
   GLuint vao = UNKNOWN;
+  GLuint array_buffer = UNKNOWN;
   GLuint active_unit = UNKNOWN;
   std::array<GLuint, UNITS> unit_texture;
   std::array<GLuint, UNITS> unit_sampler;
@@ -506,6 +507,7 @@ struct GLState {
     unpack_known = false;
     program = UNKNOWN;
     vao = UNKNOWN;
+    array_buffer = UNKNOWN;
     active_unit = UNKNOWN;
     unit_texture.fill(UNKNOWN);
     unit_sampler.fill(UNKNOWN);
@@ -746,7 +748,14 @@ public:
 
     const auto& gl = shared->gl;
     if (bind_only_to_upload && allocated && dirty_range.length == 0) return;
-    gl.BindBuffer(target_type, gl_buffer);
+    if (!(type == BufferBindingType::ArrayBuffer && shared->state.array_buffer == gl_buffer)) {
+      // (an ArrayBuffer that is bound already stays so: the upload below goes through the
+      // generic binding, which is this buffer then)
+      gl.BindBuffer(target_type, gl_buffer);
+      if (type == BufferBindingType::ArrayBuffer) {
+        shared->state.array_buffer = gl_buffer;
+      }
+    }
 
     if (!allocated) {
       gl.BufferData(target_type, host_buffer.size(), nullptr, GL_DYNAMIC_DRAW);
@@ -825,6 +834,16 @@ public:
   }
   void unbindProgram(const GLProcTable& gl) const {
     gl.UseProgram(0);
+  }
+
+  /// The array buffer binding matters here only because the pointer calls capture it, and
+  /// nothing outside a submit binds (see GLState::forget): the call goes out only when the
+  /// binding differs. Consecutive draws take their instance data from one buffer, so most of
+  /// them need no bind at all.
+  void bindArrayBuffer(const GLProcTable& gl, GLState& state, GLuint buffer) const {
+    if (state.array_buffer == buffer) return;
+    state.array_buffer = buffer;
+    gl.BindBuffer(GL_ARRAY_BUFFER, buffer);
   }
 
   static auto attributeType(VertexFormat format, GLint& size, GLenum& type) -> bool {
@@ -961,7 +980,7 @@ public:
         if (bindings) {
           gl.BindVertexBuffer(0, gl_geometry_buf->gl_buffer, static_cast<GLintptr>(vertex_buffer.range.offset), static_cast<GLsizei>(geometry_stride));
         } else {
-          gl.BindBuffer(GL_ARRAY_BUFFER, gl_geometry_buf->gl_buffer);
+          bindArrayBuffer(gl, state, gl_geometry_buf->gl_buffer);
           bindVertexAttributes(gl, attributes, VertexBinding::Geometry, geometry_stride, vertex_buffer.range.offset);
         }
       }
@@ -975,7 +994,7 @@ public:
         if (bindings) {
           gl.BindVertexBuffer(1, gl_instance_buf->gl_buffer, static_cast<GLintptr>(instance_buffer.range.offset), static_cast<GLsizei>(instance_stride));
         } else {
-          gl.BindBuffer(GL_ARRAY_BUFFER, gl_instance_buf->gl_buffer);
+          bindArrayBuffer(gl, state, gl_instance_buf->gl_buffer);
           bindVertexAttributes(gl, attributes, VertexBinding::Instance, instance_stride, instance_buffer.range.offset);
         }
       }
