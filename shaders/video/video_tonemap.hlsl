@@ -33,34 +33,56 @@ float tmLinear(float x, ToneParams p) {
   return p.dst_min + t * p.param * (p.dst_max - p.dst_min);
 }
 
-// Two quadratics joined at the scene average, C1 continuous and monotonic.
+// Two hyperbolas joined by a straight line, C1 continuous and monotonic. The line goes through the
+// knee: the scene's average, and where it is shown. The approach is that of libplacebo's spline, with
+// its constants, so that a picture looks here as it does in the players built on that.
+//
+// The knee keeps its place in the range, only pulled towards being shown as bright as it is. A scene
+// that is all highlights (a fade to white) thus stays at the top of the display's range: held to a
+// fixed level below it, it came out grey, with what little it varies by stretched over the rest.
 float tmSpline(float x, ToneParams p) {
-  float pivot = p.scene_avg > 0.0 ? p.scene_avg : lerp(p.src_min, p.src_max, 0.3);
-  pivot = clamp(pivot, p.src_min + 1e-4, p.src_max - 1e-4);
-  // Mid-tones up to ~40 nits (0.75 of an SDR PQ range) are kept.
-  float out_pivot = min(pivot, lerp(p.dst_min, p.dst_max, 0.75));
-  out_pivot = max(out_pivot, p.dst_min + 1e-4);
-  if (p.src_max < p.dst_max) {
-    out_pivot = lerp(pivot, p.dst_min + (pivot - p.src_min) * (p.dst_max - p.dst_min) / max(p.src_max - p.src_min, 1e-6), 0.5);
-  }
+  const float KNEE_MIN = 0.1;
+  const float KNEE_MAX = 0.8;
+  const float KNEE_DEFAULT = 0.4;
+  const float KNEE_RELATIVE = 0.4; // 0: as bright as in the source, 1: at the same place of the range
+  float src_range = max(p.src_max - p.src_min, 1e-4);
+  float dst_range = max(p.dst_max - p.dst_min, 1e-4);
 
-  float toe_len = max(pivot - p.src_min, 1e-6);
-  float sh_len = max(p.src_max - pivot, 1e-6);
-  float slope = 0.5 + p.param;
-  slope = min(slope, 2.0 * (p.dst_max - out_pivot) / sh_len);
-  slope = min(slope, 2.0 * (out_pivot - p.dst_min) / toe_len);
-  slope = max(slope, 0.0);
+  float place = p.scene_avg > 0.0 ? (p.scene_avg - p.src_min) / src_range : KNEE_DEFAULT;
+  place = clamp(place, KNEE_MIN, KNEE_MAX);
+  float src_knee = p.src_min + place * src_range;
+  float relative = p.dst_min + place * dst_range;
+  float dst_knee_min = p.dst_min + KNEE_MIN * dst_range;
+  float dst_knee_max = p.dst_min + KNEE_MAX * dst_range;
+  // A knee darker than the display's black cannot be shown as it is.
+  float t = saturate((src_knee - p.dst_min) / (dst_knee_min - p.dst_min));
+  float weight = lerp(1.0, KNEE_RELATIVE, t * t * (3.0 - 2.0 * t));
+  float dst_knee = max(lerp(min(src_knee, dst_knee_max), relative, weight), dst_knee_min);
 
-  float d = x - pivot;
-  if (d >= 0.0) {
-    float a = (p.dst_max - out_pivot - slope * sh_len) / (sh_len * sh_len);
-    d = min(d, sh_len);
-    return out_pivot + slope * d + a * d * d;
-  } else {
-    float b = (p.dst_min - out_pivot + slope * toe_len) / (toe_len * toe_len);
-    d = max(d, -toe_len);
-    return out_pivot + slope * d + b * d * d;
+  // From here on relative to the knee.
+  float in_min = p.src_min - src_knee;
+  float in_max = p.src_min + src_range - src_knee;
+  float out_min = p.dst_min - dst_knee;
+  float out_max = p.dst_min + dst_range - dst_knee;
+
+  // The closer the two peaks, the closer to 1 the slope at the knee.
+  float ratio = clamp(1.5 * (p.src_max / max(p.dst_max, 1e-4) - 1.0), 0.2, 1.2);
+  float slope = pow(out_min / in_min, (1.0 - p.param) * ratio);
+
+  float v = clamp(x - src_knee, in_min, in_max);
+  if (v < 0.0) {
+    float k = (slope * in_min - out_min) / (out_min * in_min);
+    return dst_knee + slope * v / (1.0 + k * v);
   }
+  // Straight a little past the knee, where there is something to compress above it.
+  float line_out = slope * in_max > out_max ? 0.135 * out_max : 0.0;
+  float line_in = line_out / slope;
+  if (v <= line_in) return dst_knee + slope * v;
+  float rest_in = in_max - line_in;
+  float rest_out = out_max - line_out;
+  float q = (slope * rest_in - rest_out) / (rest_out * rest_in);
+  float d = v - line_in;
+  return dst_knee + line_out + slope * d / (1.0 + q * d);
 }
 
 // ITU-R BT.2390 EETF

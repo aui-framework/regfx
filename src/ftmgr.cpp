@@ -1044,6 +1044,17 @@ auto FontManager::getAtlasPage(AtlasMode mode, uint8_t page) const -> Arc<Textur
   return pimpl->atlasOf(mode).getPage(page);
 }
 
+void FontManager::resetDevice(Device* device) {
+  FontManagerPrivate* p = pimpl;
+  p->grayscale_atlas.resetDevice(device);
+  p->color_atlas.resetDevice(device);
+  p->own_staging.clear();
+  p->own_retired.clear();
+  p->device = device;
+  // What a font remembers of where its glyphs were is checked again.
+  p->glyph_stamp++;
+}
+
 void FontManager::uploadDirty(BlitPassEncoder* blit_pass) {
   // No context stages for this call: every piece gets a buffer of its own, which is kept for
   // the next few uploads - as long as a frame can be in flight - and never written again.

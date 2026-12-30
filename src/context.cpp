@@ -366,10 +366,22 @@ public:
         return;
       }
     }
-    // The raster lives in the atlas of the context this drawable was made by: gone with it,
-    // and of no use to a canvas of another context (another device).
-    if (registry.expired()) return;
-    if (const Context* canvas_context = canvas.getContext(); !canvas_context || canvas_context->getPrivate() != context) return;
+    // The raster lives in the atlas of the context this drawable was made by, and is of no use to
+    // a canvas of another context (another device). A drawable whose context is gone, or whose
+    // device was lost, belongs to the context it is drawn with next: it is rasterized again there.
+    const Context* canvas_context = canvas.getContext();
+    if (!canvas_context) return;
+    // The registry tells whether the context is gone, not the pointer: the next context may have
+    // been made at the address of the one that was destroyed.
+    if (registry.expired() || canvas_context->getPrivate() != context) {
+      const std::shared_ptr<DrawableCache::Registry> old_registry = registry.lock();
+      if (old_registry && context->getDevice() && !context->getDevice()->isLost()) return;
+      if (old_registry) std::erase(old_registry->live, this);
+      rasters.clear();
+      context = canvas_context->getPrivate();
+      registry = context->drawable_cache.registry;
+      context->drawable_cache.registry->live.push_back(this);
+    }
     Matrix2D transform = canvas.getTransform();
     vec2 scale;
     scale.x = length(vec2(transform.a, transform.b));
@@ -438,6 +450,12 @@ Context::~Context() {
     }
   }
   if (pimpl) {
+    // A drawable may outlive its context; its rasters are pages of this context's atlas, on this
+    // context's device, which may be about to go too (a device made anew after it was lost).
+    for (DrawableSVG* drawable : pimpl->drawable_cache.registry->live) {
+      drawable->rasters.clear();
+    }
+    pimpl->drawable_cache.registry->live.clear();
     // A canvas that is destroyed (or reset) after its context must not hand its path frame
     // back to it, nor encode what it recorded with it.
     std::vector<ContextClient*> clients = std::move(pimpl->clients);
@@ -696,6 +714,7 @@ auto ContextPrivate::createObjects(Resources resources, ErrorCallback error_call
   sdf_border = createRenderProgram(resources, error_callback, "sdf_border.vert.rgsh", "sdf_border.frag.rgsh", "sdf_border");
   sdf_texture = createRenderProgram(resources, error_callback, "sdf_texture.vert.rgsh", "sdf_texture.frag.rgsh", "sdf_texture");
   image = createRenderProgram(resources, error_callback, "image.vert.rgsh", "image.frag.rgsh", "image");
+  image_plain = createRenderProgram(resources, error_callback, "image.vert.rgsh", "image_plain.frag.rgsh", "image_plain");
   shadow = createRenderProgram(resources, error_callback, "shadow.vert.rgsh", "shadow.frag.rgsh", "shadow");
   fx_blur = createRenderProgram(resources, error_callback, "fx.vert.rgsh", "fx_blur.frag.rgsh", "fx_blur");
   fx_morph = createRenderProgram(resources, error_callback, "fx.vert.rgsh", "fx_morph.frag.rgsh", "fx_morph");
@@ -852,6 +871,11 @@ auto Context::createPicture(Arc<Texture> texture, UV uv) -> Arc<Picture> {
 auto Context::prepareImage(const Arc<Image>& image) -> bool {
   if (!image) return false;
   return image->getPrivate()->prepare(pimpl, image) != nullptr;
+}
+
+auto Context::prepareImageTexture(const Arc<Image>& image) -> Arc<Texture> {
+  if (!image) return nullptr;
+  return image->getPrivate()->prepare(pimpl, image);
 }
 
 auto ContextPrivate::createSvg(std::string_view svg_document) -> Arc<Drawable> {

@@ -28,13 +28,13 @@
     float u_lodBias;
     float u_ditherScale;
     float4 u_texSize;   // w, h, 1/w, 1/h
-    float4 u_cubic;     // B, C, last mip level
+    float4 u_cubic;     // B, C, last mip level, ceiling of a filtered texel over its alpha (0: 1)
     float4 u_dstXform;  // dst copy uv = devicepos * xy + zw
     float4 u_srcTf0;
     float4 u_srcTf1;
     float4 u_dstTf0;
     float4 u_dstTf1;
-    float4 u_gamut[3];  // rows of linear src -> linear dst, w = linear scale
+    float4 u_gamut[3];  // rows of linear src -> linear dst; w: linear scale, content headroom, target headroom
     int4 u_cfTypes;
     float4 u_cf[20];
 };
@@ -117,9 +117,10 @@ float4 sampleCubic(float2 uv, float4 clamp_rect) {
         }
         sum += wy[j] * row;
     }
-    // Negative lobes may overshoot: keep the result a valid premultiplied color.
+    // Negative lobes may overshoot: keep the result a valid premultiplied color, no brighter than
+    // the texture can hold -- SDR white for a unorm one, far more for a float (HDR) one.
     sum.a = saturate(sum.a);
-    sum.rgb = clamp(sum.rgb, 0.0, sum.a);
+    sum.rgb = clamp(sum.rgb, 0.0, sum.a * (u_cubic.w > 0.0 ? u_cubic.w : 1.0));
     return sum;
 }
 
@@ -203,9 +204,10 @@ float4 sampleReduced(float2 uv, float4 cr) {
         }
         sum += wy[j] * row;
     }
-    // Negative lobes may overshoot: keep the result a valid premultiplied color.
+    // Negative lobes may overshoot: keep the result a valid premultiplied color, no brighter than
+    // the texture can hold -- SDR white for a unorm one, far more for a float (HDR) one.
     sum.a = saturate(sum.a);
-    sum.rgb = clamp(sum.rgb, 0.0, sum.a);
+    sum.rgb = clamp(sum.rgb, 0.0, sum.a * (u_cubic.w > 0.0 ? u_cubic.w : 1.0));
     return sum;
 }
 
@@ -287,7 +289,9 @@ float4 main(PSInput input) : SV_Target0 {
         if (u_flags & IMG_XFORM) {
             float4 u = unpremul(tex);
             float3 lin = toLinear(u.rgb, u_srcTf0, u_srcTf1);
-            lin = float3(dot(u_gamut[0].xyz, lin), dot(u_gamut[1].xyz, lin), dot(u_gamut[2].xyz, lin)) * u_gamut[0].w;
+            lin = float3(dot(u_gamut[0].xyz, lin), dot(u_gamut[1].xyz, lin), dot(u_gamut[2].xyz, lin));
+            // w of the other two rows: the picture's headroom and the one it is fitted into.
+            lin = toneMapHeadroom(lin, u_gamut[1].w, u_gamut[2].w) * u_gamut[0].w;
             u.rgb = fromLinear(lin, u_dstTf0, u_dstTf1);
             tex = premul(u);
         }

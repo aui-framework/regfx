@@ -44,6 +44,7 @@ public:
     FontStyle style;
     bool color = false;
     std::vector<VariationAxisInfo> axes;
+    bool system = false;         // indexed by indexSystemFonts
     bool load_failed = false;
     bool coverage_ready = false;
     std::vector<std::pair<char32_t, char32_t>> coverage; // lazy faces, for the last-resort scan
@@ -52,6 +53,7 @@ public:
   struct Family {
     std::string name;
     std::vector<size_t> faces;
+    bool system = false; // of system faces only; the application's take its place (see addFace)
   };
 
   explicit FontCollectionPrivate(FontManager* manager);
@@ -68,6 +70,9 @@ public:
   /// For indexing files and reading the coverage of faces that are not loaded; made on
   /// first use. The faces that are loaded belong to the manager's library.
   FT_Library scan_library = nullptr;
+  bool system_fonts_added = false;
+  /// The system fonts were added, and nothing has needed one of them yet.
+  bool system_fonts_pending = false;
 
   /// Takes a string_view for a key, so that a lookup copies nothing (see findCached).
   struct KeyHash {
@@ -89,12 +94,16 @@ public:
   auto addFace(Face face, std::string_view alias) -> size_t;
   auto registerTypeface(const Arc<Typeface>& typeface, std::string_view alias) -> size_t;
   /// Adds the faces of a font file (a UTF-8 path) without loading them. Returns how many.
-  auto indexFile(std::string_view path) -> size_t;
+  auto indexFile(std::string_view path, bool system) -> size_t;
+  /// Indexes the system fonts if they were added and are not indexed yet.
+  void indexSystemFonts();
   auto ensureLoaded(size_t face_index) -> bool;
   void ensureCoverage(size_t face_index);
   auto faceCovers(size_t face_index, char32_t cp) -> bool;
 
-  auto findFamily(std::string_view name) const -> const Family*;
+  /// Looks among the application's families first; one that is not there is what the system
+  /// fonts are indexed for.
+  auto findFamily(std::string_view name) -> const Family*;
   /// CSS Fonts 4 §5.2 font style matching inside one family.
   auto matchInFamily(const Family& family, FontStyle style) -> std::optional<text::MatchedFace>;
   auto match(std::span<const std::string> families, FontStyle style) -> text::MatchedFace;

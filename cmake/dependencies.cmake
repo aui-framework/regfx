@@ -16,9 +16,8 @@ if (BUILD_SHARED_LIBS)
     set(_regfx_private PRIVATE)
 endif ()
 
-# FreeType and HarfBuzz are installed packages: HarfBuzz links the bundled FreeType, and is built
-# without it when FreeType is external.
-if (NOT REGFX_EXTERNAL_FREETYPE)
+# FreeType and HarfBuzz are installed packages: HarfBuzz links FreeType.
+if (REGFX_PNG)
     # libpng: the color emoji of bitmap fonts (CBDT, sbix) are PNG. The same versions as AUI's, so a static regfx and
     # AUI share one copy of each.
     unset(_regfx_zlib_args)
@@ -35,28 +34,26 @@ if (NOT REGFX_EXTERNAL_FREETYPE)
             LINK STATIC ${_regfx_private}
             CMAKE_ARGS -DPNG_SHARED=OFF -DPNG_STATIC=ON -DPNG_FRAMEWORK=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF
                        ${_regfx_policy_arg})
-    # FT_DISABLE_ZLIB: FreeType's own zlib for gzip-compressed fonts, libpng links the one above
-    auib_import(freetype https://gitlab.freedesktop.org/freetype/freetype.git
-            VERSION VER-2-13-3
-            LINK STATIC ${_regfx_private}
-            PATCHES "${_regfx_third_party}/freetype.patch"
-            CMAKE_ARGS -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON -DFT_REQUIRE_PNG=ON
-                       -DFT_DISABLE_BROTLI=ON ${_regfx_policy_arg})
+    set(_regfx_ft_png -DFT_REQUIRE_PNG=ON)
+else ()
+    # (FreeType would look for a system libpng on its own)
+    set(_regfx_ft_png -DFT_DISABLE_PNG=ON)
 endif ()
 
-if (NOT REGFX_EXTERNAL_HARFBUZZ)
-    if (REGFX_EXTERNAL_FREETYPE)
-        set(_regfx_hb_freetype OFF)
-    else ()
-        set(_regfx_hb_freetype ON)
-    endif ()
-    auib_import(harfbuzz https://github.com/harfbuzz/harfbuzz
-            VERSION 10.2.0
-            LINK STATIC ${_regfx_private}
-            PATCHES "${_regfx_third_party}/harfbuzz.patch"
-            CMAKE_ARGS -DHB_BUILD_SUBSET=OFF -DHB_HAVE_FREETYPE=${_regfx_hb_freetype} -DHB_HAVE_CORETEXT=OFF
-                       ${_regfx_policy_arg})
-endif ()
+# FT_DISABLE_ZLIB: FreeType's own zlib for gzip-compressed fonts, libpng links the one above
+auib_import(freetype https://gitlab.freedesktop.org/freetype/freetype.git
+        VERSION VER-2-13-3
+        LINK STATIC ${_regfx_private}
+        PATCHES "${_regfx_third_party}/freetype.patch"
+        CMAKE_ARGS -DFT_DISABLE_HARFBUZZ=ON -DFT_DISABLE_ZLIB=ON -DFT_DISABLE_BZIP2=ON ${_regfx_ft_png}
+                   -DFT_DISABLE_BROTLI=ON ${_regfx_policy_arg})
+
+auib_import(harfbuzz https://github.com/harfbuzz/harfbuzz
+        VERSION 10.2.0
+        LINK STATIC ${_regfx_private}
+        PATCHES "${_regfx_third_party}/harfbuzz.patch"
+        CMAKE_ARGS -DHB_BUILD_SUBSET=OFF -DHB_HAVE_FREETYPE=ON -DHB_HAVE_CORETEXT=OFF
+                   ${_regfx_policy_arg})
 
 auib_import(SheenBidi https://github.com/Tehreer/SheenBidi
         VERSION v3.0.0

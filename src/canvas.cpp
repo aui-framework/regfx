@@ -605,14 +605,31 @@ struct ImageContents {
   image::VertexUBO vertex_ubo = {};
   ImageUniforms fragment_ubo;
 
+  /// Whether the draw is one sample a pixel and nothing more: what image_plain.frag.hlsl draws.
+  auto isPlain(std::span<const Instance> instances) const -> bool {
+    if ((fragment_ubo.u_flags & ~(IMG_CLAMP | IMG_OPAQUE)) != 0 || fragment_ubo.u_ditherScale != 0.0f) return false;
+    for (const int32_t type : fragment_ubo.color->u_cf.types) {
+      if (type != CF_NONE) return false;
+    }
+    // A negative radius: whole pixels, no edge to evaluate (image::Instance::a_clip).
+    return std::all_of(instances.begin(), instances.end(), [](const Instance& instance) { return instance.a_rounding.x < 0.0f; });
+  }
+
   void render(ContextPrivate* context, PassBinder& render_pass, const vec4& rt_matrix, const ColorAttachmentDesc& color_desc, UniformWriter& uniforms, TransientBuffer& vertex_buffer, std::span<const Instance> instances, const BufferView& uploaded) const {
+    const bool plain = context->getProgramImagePlain() && isPlain(instances);
     render_pass.setPipeline(context->getPipelineCache().getPipeline(RenderPipelineDesc {
-        .program = context->getProgramImage(),
+        .program = plain ? context->getProgramImagePlain() : context->getProgramImage(),
         .color_desc = color_desc,
         .primitive_mode = PrimitiveMode::Triangle,
     }));
     render_pass.bindTexture(image::s_texture, s_texture);
     render_pass.bindSampler(image::s_texture, s_sampler ? s_sampler : context->getSampler(FilterMode::Linear));
+    if (plain) {
+      render_pass.bindUniform(image::Vertex_UBO, uniforms.vertex(withRt(vertex_ubo, rt_matrix)));
+      render_pass.bindUniform(image::Fragment_UBO, uniforms.fragment(fragment_ubo.whole()));
+      drawInstances(render_pass, vertex_buffer, instances, uploaded);
+      return;
+    }
     render_pass.bindTexture(image::s_mask, s_mask ? s_mask : context->getDummyTexture(), context->getSampler(FilterMode::Linear));
     render_pass.bindTexture(image::s_dst, s_dst ? s_dst : context->getDummyTexture());
     render_pass.bindSampler(image::s_dst, context->getSampler(FilterMode::Nearest));
@@ -1186,6 +1203,9 @@ struct CanvasState {
   // No clip: more than any surface (a scissor has 16 bits). computeClipBounds() cuts it to the
   // surface and the layer.
   Rect clip_rect {0.0f, 0.0f, 65536.0f, 65536.0f};
+  // What Canvas::limitHeadroom narrowed pictures to, as a multiple of SDR white; 0 for no limit
+  // beyond the surface's own (SurfaceProps::hdr_headroom).
+  float headroom_limit = 0.0f;
 };
 
 /// Copies a region of the owning layer into `dst` before the segment's pass (dst reads).
@@ -1250,6 +1270,7 @@ struct Layer {
   Layer* parent = nullptr;
   bool culled = false;
   bool offscreen = true;
+  bool keeps_contents = false;  // offscreen, and not begun transparent: see CanvasPrivate::linear_root
   fx::FRect rect;               // device-space content rect (integer)
   Arc<Texture> texture;
   float ox = 0.0f, oy = 0.0f;   // device coordinate of texel (0, 0)
@@ -1276,6 +1297,7 @@ struct Layer {
   Arc<ImageFilter> backdrop;
   TileMode backdrop_tile = TileMode::Clamp;
   Matrix2D backdrop_ctm;
+  bool backdrop_sdr = false;
 
   Layer() { segments.emplace_back(); }
 
@@ -1355,6 +1377,12 @@ public:
   ColorSpace working_space;       // space draws blend in
   ColorSpaceXform srgb_to_working;
   bool output_transform = false;  // render in linear F16, encode on the final blit
+  /// What the surface shows before it is encoded, with an output transform. Kept for as long as the
+  /// canvas is given the same surface: a recording that redraws a part of it goes over the rest, as it
+  /// does on a surface drawn into directly, while the encode writes all of the surface again.
+  Arc<Texture> linear_root;
+  const Texture* linear_root_of = nullptr; // the surface it is of; only compared
+  ColorSpace linear_root_space;
   float dither_scale = 1.0f / 255.0f;
   PixelFormat layer_format = PixelFormat::R8G8B8A8Unorm;
   PixelFormat root_format = PixelFormat::R8G8B8A8Unorm;
@@ -1605,6 +1633,11 @@ public:
     clipBoundsChanged();
   }
 
+  /// What SDR white is written as on a linear surface.
+  auto linearWhiteScale() const -> float {
+    return props.sdr_white_nits / std::max(props.linear_white_nits, 1.0f);
+  }
+
   void configureColor() {
     const PixelFormat fmt = surface ? surface->getDesc().pixel_format : PixelFormat::R8G8B8A8Unorm;
     const bool srgb_format = fmt == PixelFormat::R8G8B8A8UnormSrgb || fmt == PixelFormat::B8G8R8A8UnormSrgb;
@@ -1612,10 +1645,10 @@ public:
     const ColorSpace& cs = props.color_space;
 
     // HDR transfers cannot be blended in: render linear and encode on the final blit. Linear
-    // float surfaces (scRGB) need it too when SDR white is not at 1.0 (= 80 nits).
+    // float surfaces (scRGB) need it too when SDR white is not at 1.0 (see linear_white_nits).
     const bool hdr_tf = cs.transfer.isHdr();
     const bool scrgb = float_format && cs.transfer.isLinear();
-    const float scrgb_scale = scrgb ? props.sdr_white_nits / 80.0f : 1.0f;
+    const float scrgb_scale = scrgb ? linearWhiteScale() : 1.0f;
     output_transform = hdr_tf || (scrgb && std::abs(scrgb_scale - 1.0f) > 1e-3f);
 
     if (output_transform || srgb_format) {
@@ -1635,6 +1668,32 @@ public:
     root_format = output_transform ? PixelFormat::R16G16B16A16Float : layer_format;
   }
 
+  void dropLinearRoot() {
+    if (linear_root && context) context->releaseTexture(std::move(linear_root));
+    linear_root = nullptr;
+    linear_root_of = nullptr;
+  }
+
+  /// The linear picture of the surface, transparent when it was just made. Null if it cannot be made.
+  auto ensureLinearRoot(CommandBuffer* cmd) -> const Arc<Texture>& {
+    if (linear_root) return linear_root;
+    TexturePool::Request request;
+    request.size = surface_size;
+    request.format = root_format;
+    request.optimized_clear_color = Color {0, 0, 0, 0};
+    request.label = "CanvasLinearRoot";
+    linear_root = context->acquireRetainedTexture(request);
+    if (!linear_root) return linear_root;
+    linear_root_of = surface.get();
+    linear_root_space = working_space;
+    fx::FxContext ctx = baseFxContext(cmd);
+    fx::FxImage target;
+    target.texture = linear_root;
+    target.content = surfaceRect();
+    runClear(ctx, target);
+    return linear_root;
+  }
+
   void setSurface(Arc<Texture> surface_in, const SurfaceProps& props_in) {
     surface = std::move(surface_in);
     props = props_in;
@@ -1651,6 +1710,7 @@ public:
       clip_stack.clear();
       folded_clips.clear();
       clearRecording();
+      dropLinearRoot();
       return;
     }
     surface_size = surface->getDesc().size;
@@ -1660,6 +1720,8 @@ public:
     rt_matrix.z = -1.0f;
     rt_matrix.w = 1.0f;
     configureColor();
+    // Another SDR white is only another encode; other primaries, or another surface, are not.
+    if (!output_transform || linear_root_of != surface.get() || !(linear_root_space == working_space)) dropLinearRoot();
     resetLayers();
   }
 
@@ -1933,6 +1995,11 @@ public:
            corner(clip.max_x, clip.min_y, -1.0f, 1.0f, mask.rounding.tr, shape.max_x, shape.min_y, rounding.tr) &&
            corner(clip.min_x, clip.max_y, 1.0f, -1.0f, mask.rounding.bl, shape.min_x, shape.max_y, rounding.bl) &&
            corner(clip.max_x, clip.max_y, -1.0f, -1.0f, mask.rounding.br, shape.max_x, shape.max_y, rounding.br);
+  }
+
+  /// Clips a scissor expresses exactly are all in getClipBounds(); any other needs coverage.
+  auto clipsAreScissorOnly() const -> bool {
+    return std::ranges::all_of(currentClips(), [](const LogicalClipMask& mask) { return mask.op == ClipOp::Intersect && mask.scissor_only; });
   }
 
   static auto maskCanUseScissorOnly(const LogicalClipMask& mask) -> bool {
@@ -3179,11 +3246,14 @@ public:
   /// The third pass of buildBatches: lays the batches out in batch_instances and writes the
   /// instances of the commands into them.
   void writeInstances(std::span<DrawCommand* const> commands) {
-    // Every batch starts on a 16 byte boundary of the buffer (and so of the upload).
+    // Batches lie back to back, on 4 byte boundaries (what a vertex buffer offset needs on
+    // every backend; every instance is a multiple of 4 bytes): the batches of one type that
+    // follow each other are then whole instances apart, and a backend that draws them with a
+    // first instance (Vulkan) does not bind the buffer again for each of them.
     uint32_t total = 0;
     for (CommandBatch& batch : batches) {
       batch.data_first = total;
-      total += (batch.data_bytes + 15u) & ~15u;
+      total += (batch.data_bytes + 3u) & ~3u;
     }
     batch_instances.resize(total);
     for (size_t i = 0; i < commands.size(); i++) {
@@ -3976,10 +4046,7 @@ public:
     Layer* layer = current_state.layer;
     const Matrix2D& m = current_state.matrix;
     if (!layer || layer->culled || m.b != 0.0f || m.c != 0.0f) return false;
-    // Clips a scissor expresses exactly are all in getClipBounds(); any other needs coverage.
-    for (const LogicalClipMask& clip_mask : currentClips()) {
-      if (clip_mask.op != ClipOp::Intersect || !clip_mask.scissor_only) return false;
-    }
+    if (!clipsAreScissorOnly()) return false;
 
     const BoundingBox clip = getClipBounds();
     const BoundingBox region = intersectBounds(computeBounds(m, rect), clip);
@@ -4122,8 +4189,12 @@ public:
       }
       return;
     }
-    const BoundingBox bounds {{std::max(std::floor(dev[0]), static_cast<float>(cl)), std::max(std::floor(dev[1]), static_cast<float>(ct))},
-                              {std::min(std::ceil(dev[2]), static_cast<float>(cr)), std::min(std::ceil(dev[3]), static_cast<float>(cb))}};
+    // What the path can change, not cut to the clip. The clip only drops tiles that lie wholly
+    // outside it: a tile across its edge is drawn whole, and only the scissor stops it there.
+    // Bounds cut to the clip told the batcher the draw lay inside its scissor, and a batch drew
+    // it under a wider one (canShareScissor) -- past the clip, onto pixels a partial redraw had
+    // not cleared, where antialiased edges and translucent fills built up frame after frame.
+    const BoundingBox bounds {{std::floor(dev[0]), std::floor(dev[1])}, {std::ceil(dev[2]), std::ceil(dev[3])}};
 
     // Runs of plain solid paths (icons, glyph outlines, illustrations) extend the previous
     // command instead of recording a new one: the per-draw cost is then one list entry.
@@ -4275,6 +4346,7 @@ public:
   /// Points the canvas at `next` (null: at none) and tells both contexts.
   void attach(ContextPrivate* next) {
     if (next == context) return;
+    dropLinearRoot();
     if (context) std::erase(context->clients, this);
     forgetContextObjects();
     context = next;
@@ -4286,6 +4358,7 @@ public:
   void contextGone() final {
     context = nullptr; // (first: nothing below hands anything back to it)
     forgetContextObjects();
+    dropLinearRoot();
     resetAll();
     dual_source_available = false;
     dual_source_ok = false;
@@ -4448,13 +4521,45 @@ public:
   std::optional<ColorSpace> xform_src;
   ColorXformGpu xform_gpu;
 
-  auto makeColorXform(const ColorSpace& src, ColorXformGpu& out) -> bool {
-    if (src == working_space) return false;
+  /// The headroom pictures are fitted into where they are drawn now: the surface's, narrowed by
+  /// limitHeadroom(). 0 for none.
+  auto targetHeadroom() const -> float {
+    const float surface_limit = props.hdr_headroom;
+    const float state_limit = current_state.headroom_limit;
+    if (!(surface_limit > 0.0f)) return state_limit;
+    if (!(state_limit > 0.0f)) return surface_limit;
+    return std::min(surface_limit, state_limit);
+  }
+
+  /// How bright a picture can be, as a multiple of SDR white: what it says, else what its
+  /// curve and its texels allow (see ImageInfo::headroom). 0 for no known peak.
+  auto contentHeadroom(const ImagePrivate& image) const -> float {
+    if (image.info.headroom > 0.0f) return image.info.headroom;
+    const TransferFunction& tf = image.info.color_space.transfer;
+    // As the image program decodes them: PQ with 1.0 at the surface's SDR white, HLG with 1.0
+    // at its reference white.
+    if (tf.kind == TransferFunction::Kind::PQ) return 10000.0f / std::max(props.sdr_white_nits, 1.0f);
+    if (tf.kind == TransferFunction::Kind::HLG) return tf.toLinear(1.0f);
+    const ColorType type = image.info.color_type;
+    if (type == ColorType::RGBA_F16 || type == ColorType::RGBA_F32) return 0.0f;
+    const PixelFormat format = image.gpu_format;
+    if (format == PixelFormat::R16G16B16A16Float || format == PixelFormat::R32G32B32A32Float) return 0.0f;
+    return 1.0f;
+  }
+
+  auto makeColorXform(const ColorSpace& src, float content_headroom, ColorXformGpu& out) -> bool {
+    const float target = targetHeadroom();
+    const bool fit = NeedsHeadroomToneMap(content_headroom, target);
+    if (src == working_space && !fit) return false;
     if (!xform_src || *xform_src != src) {
       fx::xformToGpu(src, working_space, props.sdr_white_nits, 1.0f, xform_gpu);
       xform_src = src;
     }
     out = xform_gpu;
+    // The headroom rides in the gamut rows' spare w (image.frag.hlsl): not part of the cached
+    // transform, since the limit changes with the state and the peak with the picture.
+    out.gamut[1].w = fit ? content_headroom : 0.0f;
+    out.gamut[2].w = fit ? target : 0.0f;
     return true;
   }
 
@@ -4518,21 +4623,11 @@ public:
     cmd.reach_inset = reachInset(d.transform, d.rounding, part && inside);
     cmd.instance = inst;
 
-    // A full quad on pixel boundaries under scissor-only clips writes whole pixels only, and
-    // the fragment shader skips the edge coverage then (see addImageDraw): the fixed-function
-    // form of the Porter-Duff modes is exact on such a draw, so the destination copy adds
-    // nothing. That is every compositor present: one fullscreen draw straight into the target.
-    bool coverage_one = false;
-    if (isCoverageUnsafeBlendMode(d.blend) && part && inside) {
-      coverage_one = true;
-      for (const LogicalClipMask& clip_mask : currentClips()) {
-        if (clip_mask.op != ClipOp::Intersect || !clip_mask.scissor_only) {
-          coverage_one = false;
-          break;
-        }
-      }
-    }
-    if (isAdvancedBlendMode(d.blend) || (isCoverageUnsafeBlendMode(d.blend) && !coverage_one)) {
+    // A rect on pixel boundaries under clips a scissor does writes whole pixels only (see
+    // addImageDraw): the fixed-function form of the Porter-Duff modes is exact on it, and it
+    // needs no copy of the destination. That is a compositor's present: one draw with Src.
+    const bool whole_pixels = part && inside && clipsAreScissorOnly();
+    if (isAdvancedBlendMode(d.blend) || (isCoverageUnsafeBlendMode(d.blend) && !whole_pixels)) {
       // Destination read: copy what is under the draw, blend in the shader, write with Src.
       Layer* layer = current_state.layer;
       const fx::FRect region = layer && !layer->culled
@@ -4787,6 +4882,13 @@ public:
     }
     // The reduction filter picks its mip level itself and has to know where the chain ends.
     d.ubo.u_cubic.z = static_cast<float>(std::max(d.texture->getDesc().mip_levels, 1u) - 1);
+    // And how bright a filtered texel may come out: a float texture holds light above SDR white,
+    // which the overshoot clamp of the cubic and reducing filters must not cut back to 1.
+    {
+      const PixelFormat texel_format = d.texture->getDesc().pixel_format;
+      const bool extended = texel_format == PixelFormat::R16G16B16A16Float || texel_format == PixelFormat::R32G32B32A32Float;
+      d.ubo.u_cubic.w = extended ? 65504.0f : 0.0f;
+    }
     d.sampler = samplerFor(filter, mip, local ? wrapFor(tile_x) : WrapMode::ClampToEdge, local ? wrapFor(tile_y) : WrapMode::ClampToEdge);
 
     // Color
@@ -4801,7 +4903,7 @@ public:
       if (ip->opaque && !ip->gray) {
         d.ubo.u_flags |= IMG_OPAQUE;
       }
-      if (makeColorXform(ip->info.color_space, d.ubo.u_xform)) {
+      if (makeColorXform(ip->info.color_space, contentHeadroom(*ip), d.ubo.u_xform)) {
         d.ubo.u_flags |= IMG_XFORM;
       }
       if (paint.color_filter) {
@@ -4996,6 +5098,9 @@ public:
     L->parent = parent;
     L->format = format == PixelFormat::Unknown ? layer_format : format;
 
+    fx::prepareFilterImages(context, rec.image_filter.get());
+    fx::prepareFilterImages(context, rec.backdrop.get());
+
     const Matrix2D& ctm = current_state.matrix;
     fx::FRect clip = toFRect(getClipBounds());
     // Filters need input from around the visible region.
@@ -5034,6 +5139,7 @@ public:
         L->backdrop = rec.backdrop;
         L->backdrop_tile = rec.backdrop_tile;
         L->backdrop_ctm = ctm;
+        L->backdrop_sdr = rec.backdrop && rec.backdrop_sdr;
         parent->needs_readback = true;
         // What is under the layer must be resolved before the backdrop is read. Like a dst
         // copy, the read joins the current pass if that pass draws nothing under it, so
@@ -5240,6 +5346,19 @@ public:
       runClear(ctx, layerImage(L));
       return;
     }
+    // Before the filter, not after: a blur spreads a highlight's light far over what is next to it.
+    if (L.backdrop_sdr && L.parent->texture->getDesc().pixel_format == PixelFormat::R16G16B16A16Float) {
+      if (fx::FxImage held = fx::makeTarget(ctx, src.content)) {
+        // A matrix stage ends in 0..1, whatever the matrix.
+        ColorFilterGpu clamp;
+        ColorFilter::Matrix(ColorMatrix {})->getPrivate()->toGpu(clamp);
+        fx::EffectParams p;
+        p.color_filter = &clamp;
+        fx::runEffect(ctx, held, src, p);
+        held.edge = src.edge;
+        src = held;
+      }
+    }
     resolveFilter(ctx, L.backdrop.get(), src, layerImage(L));
   }
 
@@ -5296,10 +5415,10 @@ public:
       uploadBatchInstances(vertex_buffer);
 
       // First pass of an offscreen layer starts transparent; the root keeps the surface
-      // contents unless the canvas was cleared.
+      // contents unless the canvas was cleared, its linear picture (linear_root) included.
       RenderPassDesc desc = {};
       desc.color_attachment.texture = L.texture;
-      const bool clear = first_pass && (L.clear_color.has_value() || L.offscreen);
+      const bool clear = first_pass && (L.clear_color.has_value() || (L.offscreen && !L.keeps_contents));
       desc.color_attachment.load_op = clear ? LoadOp::Clear : LoadOp::Load;
       desc.color_attachment.clear_color = L.clear_color.value_or(Color {0, 0, 0, 0});
       first_pass = false;
@@ -5664,7 +5783,12 @@ void Canvas::encodeCommands(CommandBuffer* command_encoder) {
   const bool surface_readable = (pimpl->surface->getDesc().usage & RG_TEXTURE_USAGE_SHADER_READ) != 0;
   const bool use_intermediate = pimpl->output_transform || (root.needs_readback && (pimpl->isGl() || !surface_readable));
   if (use_intermediate) {
-    root.texture = pimpl->context->acquireTransientTarget(pimpl->surface_size, pimpl->root_format);
+    if (pimpl->output_transform) {
+      root.texture = pimpl->ensureLinearRoot(command_encoder);
+      root.keeps_contents = true;
+    } else {
+      root.texture = pimpl->context->acquireTransientTarget(pimpl->surface_size, pimpl->root_format);
+    }
     root.offscreen = true;
   }
   if (!root.texture) {
@@ -5691,7 +5815,7 @@ void Canvas::encodeCommands(CommandBuffer* command_encoder) {
     if (pimpl->output_transform) {
       const ColorSpace& out_cs = pimpl->props.color_space;
       // scRGB: 1.0 == 80 nits, so SDR white sits at sdr_white / 80.
-      const float scale = out_cs.transfer.isLinear() ? pimpl->props.sdr_white_nits / 80.0f : 1.0f;
+      const float scale = out_cs.transfer.isLinear() ? pimpl->linearWhiteScale() : 1.0f;
       fx::xformToGpu(pimpl->working_space, out_cs, pimpl->props.sdr_white_nits, scale, xform);
       p.xform = &xform;
       p.dither_scale = pimpl->ditherFor(pimpl->surface->getDesc().pixel_format);
@@ -5762,6 +5886,16 @@ auto Canvas::saveLayerAlpha(std::optional<Rect> bounds, float alpha) -> uint32_t
   rec.bounds = bounds;
   rec.alpha = alpha;
   return saveLayer(rec);
+}
+
+void Canvas::limitHeadroom(float headroom) {
+  if (!std::isfinite(headroom) || headroom <= 0.0f) return;
+  float& limit = pimpl->current_state.headroom_limit;
+  limit = limit > 0.0f ? std::min(limit, headroom) : headroom;
+}
+
+auto Canvas::getHeadroomLimit() const -> float {
+  return pimpl->targetHeadroom();
 }
 
 auto Canvas::getSaveCount() const -> uint32_t {

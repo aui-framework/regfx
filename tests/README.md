@@ -31,6 +31,7 @@ ctest --test-dir <build dir> --output-on-failure
 | `regfx_atlas_test`           | The glyph / drawable atlas on a device that keeps its textures in memory: rect uploads (row pitch, placement), eviction, entries in the room of larger ones, page growth, starting over when stale.                                           |
 | `regfx_colr_test <assets dir>` | COLR color glyphs (`src/colr_paint.cpp`) on the COLRv1 test fonts of googlefonts/color-fonts (`assets/test_glyphs-glyf_colr_1*.ttf`): pixels against those of HarfBuzz's cairo renderer (`support/colr_reference.hpp`), every glyph of both fonts, the text color, variations, the font manager's color atlas glyphs. |
 | `regfx_path_test`            | Tiled analytic coverage against an independent double-precision sweep over the untiled geometry. `--aa-audit` (CTest `regfx_path_aa_test`) checks known geometric counterexamples, `--bench-only` only times the tiler.                      |
+| `regfx_color_space_test`     | Transfer function round trips (sRGB, BT.709, PQ, HLG), SDR reference white on PQ and HLG, the headroom tone map (`ToneMapHeadroom`, `ColorSpaceXform::limitHeadroom`).                                                                                                                   |
 | `regfx_video_math_test`      | Color matrices, transfer functions, chroma siting, filter kernels, lookup tables (`REGFX_VIDEO`).                                                                                                                                            |
 | `regfx_vulkan_bindings_test` | The Vulkan command encoder on a recording dispatch table: descriptor set reuse and pool growth, without a GPU (`REGFX_GPU_VULKAN`, static build).                                                                                            |
 
@@ -43,8 +44,10 @@ The checks are the macros of [support/check.hpp](support/check.hpp): `CHECK`, `C
 |-----------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `regfx_effects_gm [out dir]`      | GM scenes for layers, effects, images, color, paths and text on D3D12 with the debug layer on. Writes `<scene>.png`, fails on a debug layer message or a numeric probe. `--scene <name>` renders one scene, `--aa-test` reads back coverage of fractional rectangles, `--svg-bench <assets dir>` times the SVG scenes. |
 | `regfx_backend_compare [out dir]` | The same canvas scenes on D3D12, Vulkan and OpenGL, compared pixel by pixel (Windows).                                                                                                                                                                                                                                 |
+| `regfx_gl_formats`                | Pixel formats of the OpenGL backend: textures, uploads, and what `wrapFramebuffer` finds a framebuffer to have (EGL, no window).                                                                                                                                                                                       |
+| `regfx_wrapped_surface`           | Blend modes that replace the destination, and layers, drawn into a wrapped OpenGL framebuffer (EGL, no window).                                                                                                                                                                                                        |
 
-Both draw the scenes of the example (`example/effects_demo.cpp`) and load shaders from
+The first two draw the scenes of the example (`example/effects_demo.cpp`) and load shaders from
 `prebuilt/`.
 
 After any shader change, compare the PNGs with a run from before the change. A difference of

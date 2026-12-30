@@ -47,26 +47,3 @@ index 36516e4..f865e44 100644
    install(
      FILES ${PROJECT_BINARY_DIR}/freetype-config-version.cmake
      DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/freetype
-@@ -681,3 +694,8 @@ set(CPACK_COMPONENT_LIBRARIES_GROUP "Development")
- set(CPACK_COMPONENT_HEADERS_GROUP "Development")
- 
- include(CPack)
-+
-+
-+# regfx: options FreeType only takes from ftoption.h, as usage requirements of the target.
-+target_compile_definitions(freetype PUBLIC FT_CONFIG_OPTION_SUBPIXEL_RENDERING)
-+target_compile_definitions(freetype PUBLIC PCF_CONFIG_OPTION_LONG_FAMILY_NAMES)
-diff --git a/src/base/ftlcdfil.c b/src/base/ftlcdfil.c
-index 1e69d4d..17448bb 100644
---- a/src/base/ftlcdfil.c
-+++ b/src/base/ftlcdfil.c
-@@ -310,7 +310,8 @@
-                            FT_LcdFilter  filter )
-   {
-     static const FT_LcdFiveTapFilter  default_weights =
--                   { 0x08, 0x4d, 0x56, 0x4d, 0x08 };
-+                   //{ 0x08, 0x4d, 0x56, 0x4d, 0x08 }; // This is original
-+                   { 0x1f, 0x47, 0x6B, 0x47, 0x1f };
-     static const FT_LcdFiveTapFilter  light_weights =
-                    { 0x00, 0x55, 0x56, 0x55, 0x00 };
- 

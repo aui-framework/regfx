@@ -123,6 +123,10 @@ auto filterOutputBounds(const ImageFilter* filter, const FRect& src, const Matri
 /// Device-space extent of input needed around the output (for layer sizing).
 auto filterInputOutset(const ImageFilter* filter, const Matrix2D& ctm) -> Point;
 
+/// Makes the data images of the runtime filters in the graph ready for the GPU: called where the
+/// filter is recorded, so their uploads go in before the passes that read them.
+void prepareFilterImages(ContextPrivate* context, const ImageFilter* filter);
+
 /// Runs the filter graph; `src` is what null inputs refer to.
 auto evaluateFilter(FxContext& ctx, const ImageFilter* filter, const FxImage& src) -> FxImage;
 

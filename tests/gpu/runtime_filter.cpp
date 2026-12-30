@@ -170,7 +170,7 @@ void filtered(Canvas& c, Arc<ImageFilter> filter, CONTENT&& content, std::option
 }
 
 struct Programs {
-  Arc<FilterProgram> tint, shift, fill, mask;
+  Arc<FilterProgram> tint, shift, fill, mask, data;
 };
 
 void runScenes(GLDevice& device, Context& context, const Arc<Texture>& surface, const Programs& p) {
@@ -301,6 +301,31 @@ void runScenes(GLDevice& device, Context& context, const Arc<Texture>& surface, 
   }
 
   {
+    const char* scene = "data image";
+    // Four RGBA_F32 texels in a linear colour space: read as stored, past 1 and all.
+    const float texels[16] = {0.5f, 0, 0.2f, 1, 1.0f, 0, 0.4f, 1, 1.5f, 0, 0.6f, 1, 2.0f, 0, 0.8f, 1};
+    ColorSpace linear = ColorSpace::SRGB();
+    linear.transfer = TransferFunction::Linear();
+    const Arc<Image> data = Image::MakeRaster(ImageInfo::Make(4, 1, ColorType::RGBA_F32, AlphaType::Premul, linear), texels);
+    CHECK(data != nullptr);
+    struct {
+      float scale[4] = {0.5f, 0, 0, 0};
+    } params;
+    RuntimeFilter rf;
+    rf.program = p.data;
+    rf.setUniforms(params);
+    rf.textures[1] = data;
+    // The first frame that draws it: the image goes up before the pass reads it.
+    const Frame f = render(device, context, surface, [&](Canvas& c) {
+      filtered(c, ImageFilter::Runtime(rf), [](Canvas& c) { fill(c, Color {1, 1, 1, 1}, Rect {0, 0, W, H}); });
+    });
+    CHECK_PIXEL(f, 8, 32, 64, 128, 51, 255);
+    CHECK_PIXEL(f, 24, 32, 128, 128, 102, 255);
+    CHECK_PIXEL(f, 40, 32, 191, 128, 153, 255);
+    CHECK_PIXEL(f, 56, 32, 255, 128, 204, 255);
+  }
+
+  {
     const char* scene = "parameters past the shader's";
     RuntimeFilter rf;
     rf.program = p.tint;
@@ -329,8 +354,9 @@ void runContext(GLDevice& device) {
   p.shift = context->createFilterProgram(resources, errors, "runtime_shift.frag.rgsh");
   p.fill = context->createFilterProgram(resources, errors, "runtime_fill.frag.rgsh");
   p.mask = context->createFilterProgram(resources, errors, "runtime_mask.frag.rgsh");
+  p.data = context->createFilterProgram(resources, errors, "runtime_data.frag.rgsh");
   CHECK_MSG(g_errors == 0, "making the filter programs reported %d errors", g_errors);
-  if (!p.tint || !p.shift || !p.fill || !p.mask) {
+  if (!p.tint || !p.shift || !p.fill || !p.mask || !p.data) {
     CHECK_MSG(false, "a filter program was not made");
     return;
   }
@@ -339,6 +365,7 @@ void runContext(GLDevice& device) {
   CHECK(p.fill->getInputMask() == 0);
   CHECK(p.mask->getUniformSize() == 0);
   CHECK(p.mask->getInputMask() == 3);
+  CHECK(p.data->getInputMask() == 3);
 
   g_errors = 0;
   CHECK(context->createFilterProgram(resources, errors, "runtime_bad.frag.rgsh") == nullptr);

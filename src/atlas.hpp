@@ -306,6 +306,17 @@ public:
     return true;
   }
 
+  /// Starts over on another device, the one this atlas was on having been lost: every page and
+  /// every entry goes at once, uploads that were waiting included, and nothing is retired - the
+  /// old device runs nothing any more. Between recordings only.
+  void resetDevice(Device* device) {
+    pending_.clear();
+    pending_pixels_.clear();
+    reset(0);
+    retired_.clear();
+    device_ = device;
+  }
+
   /// The pages of an atlas that started over. The frame that was recorded from them may still
   /// be on its way through the GPU, so they are not let go by the atlas: whoever calls trim()
   /// takes them and keeps them until that frame is done.

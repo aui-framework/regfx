@@ -522,6 +522,10 @@ public:
     const VkResult status = handle->noteResult(handle->vk.vkGetFenceStatus(handle->device, fence), "vkGetFenceStatus");
     return status == VK_SUCCESS || status == VK_ERROR_DEVICE_LOST;
   }
+
+  auto isPending() -> bool final {
+    return fence && submitted && !isSignaled();
+  }
 };
 
 } // namespace regfx

@@ -788,9 +788,9 @@ int main(int argc, char** argv) {
 
   stage("paragraph", "system fonts indexed, a mixed-script paragraph with fallback and emoji, 120 frames", [&] {
     auto collection = FontCollection::Create(b.fonts.get());
-    const size_t faces = collection->addSystemFonts();
-    std::printf("  (%zu system faces indexed)\n", faces);
-    b.report("paragraph: after addSystemFonts() alone", true);
+    collection->addSystemFonts();
+    std::printf("  (%zu system families indexed)\n", collection->getFamilyNames().size());
+    b.report("paragraph: after indexing the system fonts alone", true);
     ParagraphStyle ps;
     ps.text_style.font_families = {"Segoe UI"};
     ps.text_style.font_size = 18.0f;

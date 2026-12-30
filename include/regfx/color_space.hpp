@@ -93,20 +93,40 @@ public:
   auto isSRGB() const -> bool;
 };
 
+/// Fits linear light into the headroom an output has, both as multiples of SDR white (linear
+/// 1.0). Below a knee at 80% of `target_headroom` nothing changes; above it the brightest
+/// channel is compressed by a curve that meets the identity there with the same slope and
+/// reaches `target_headroom` exactly at `content_headroom` -- or approaches it, when the content
+/// has no known peak (`content_headroom` 0). The three channels are scaled alike, so hue and
+/// saturation survive. `target_headroom` 0 is no limit, and content that already fits is left
+/// as it is. This is what the image program does on the GPU (toneMapHeadroom, color.hlsl).
+REGFX_API void ToneMapHeadroom(float rgb[3], float content_headroom, float target_headroom);
+
+/// Whether content reaching `content_headroom` (0: not known) has to be fitted into
+/// `target_headroom` (0: no limit).
+REGFX_API auto NeedsHeadroomToneMap(float content_headroom, float target_headroom) -> bool;
+
 /// Converts colors between two color spaces: decode -> gamut matrix -> encode.
 /// Unpremultiplied input; alpha is passed through. `scale` multiplies linear light (used for
-/// SDR white level on HDR outputs).
+/// SDR white level on HDR outputs). Between the gamut and the scale, light above
+/// `target_headroom` is tone mapped into it (ToneMapHeadroom); by default nothing is.
 class REGFX_API ColorSpaceXform {
 public:
   ColorSpace src;
   ColorSpace dst;
   ColorMatrix3 gamut; // linear src RGB -> linear dst RGB
   float scale = 1.0f;
+  float content_headroom = 0.0f;
+  float target_headroom = 0.0f;
   bool identity = true;
   bool gamut_identity = true;
 
   ColorSpaceXform() = default;
   ColorSpaceXform(const ColorSpace& src, const ColorSpace& dst, float linear_scale = 1.0f);
+
+  /// Fits what this converts into `target` (see ToneMapHeadroom); `identity` is cleared when
+  /// that has anything to do.
+  void limitHeadroom(float content, float target);
 
   auto apply(const Color& c) const -> Color;
 };
@@ -117,11 +137,20 @@ struct REGFX_API SurfaceProps {
   ColorSpace color_space = ColorSpace::SRGB();
   /// Luminance of SDR reference white for HDR outputs (PQ, HLG, scRGB). 203 nits per ITU-R BT.2408.
   float sdr_white_nits = 203.0f;
+  /// Linear float surfaces: nits of 1.0. 80 is scRGB, what a display is sent; a texture that is
+  /// read back with 1.0 at SDR white (an intermediate, not an output) sets `sdr_white_nits`.
+  float linear_white_nits = 80.0f;
   /// HLG nominal peak luminance (system gamma is derived from it).
   float hlg_peak_nits = 1000.0f;
   /// Ordered dithering of gradients and of the output transform; amplitude follows the
   /// surface bit depth (off for float surfaces).
   bool dither = true;
+  /// How far above SDR white the display shows, as a multiple of it: 1 for an SDR output, the
+  /// display's peak over `sdr_white_nits` for an HDR one. Pictures brighter than that -- an HDR
+  /// image, a float one above 1.0 -- are tone mapped into it as they are drawn, rather than
+  /// clipped by the display or the surface format (see ToneMapHeadroom, Canvas::limitHeadroom).
+  /// 0: no limit, every picture reaches the surface as it is.
+  float hdr_headroom = 0.0f;
 };
 
 } // namespace regfx

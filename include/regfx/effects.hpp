@@ -1,7 +1,9 @@
 #pragma once
 
 #include <regfx/color_space.hpp>
+#include <regfx/image.hpp>
 #include <regfx/core.hpp>
+#include <array>
 #include <cstring>
 #include <initializer_list>
 #include <optional>
@@ -230,6 +232,13 @@ struct REGFX_API RuntimeFilter {
     Transparent, // nothing
   };
   Outside outside = Outside::Input;
+
+  /// Data the shader reads by texel, by input slot: an image at slot i (1 to 3) takes the place
+  /// of input i, and the shader reads it with loadInput<i>(texel) and inputSize(i) -- the values
+  /// the image holds, unfiltered and not colour managed (a LUT, a table, a noise tile: an
+  /// RGBA_F16/RGBA_F32 image whose colour space has a linear transfer keeps its numbers as they
+  /// are). Slot 0 is the source and takes none.
+  std::array<Arc<Image>, 4> textures;
 
   template<class T>
   void setUniforms(const T& value) {

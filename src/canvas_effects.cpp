@@ -6,6 +6,7 @@
 // resolution until a consumer samples them with bilinear filtering.
 
 #include "canvas_internal.hpp"
+#include "image_internal.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -686,6 +687,17 @@ void runtimePass(FxContext& ctx, const FxImage& target, const FRect& area, LoadO
     head.u_inputRect[i] = contentUvRect(in);
     head.u_inputTexel[i] = {1.0f / tw, 1.0f / th, in.edge == TileMode::Decal ? 0.0f : 1.0f, 1.0f};
   }
+  // Data images in place of inputs: read by texel, so only their size is told.
+  std::array<Arc<Texture>, fx::RUNTIME_INPUTS> data {};
+  for (size_t i = 1; i < static_cast<size_t>(fx::RUNTIME_INPUTS) && i < rf.textures.size(); i++) {
+    if (!rf.textures[i]) continue;
+    data[i] = rf.textures[i]->getPrivate()->prepare(ctx.context, rf.textures[i]);
+    if (!data[i]) continue;
+    const auto& size = data[i]->getDesc().size;
+    head.u_inputUv[i] = {0.0f, 0.0f, 0.0f, 0.0f};
+    head.u_inputRect[i] = {0.0f, 0.0f, 1.0f, 1.0f};
+    head.u_inputTexel[i] = {1.0f / static_cast<float>(size.width), 1.0f / static_cast<float>(size.height), 1.0f, 1.0f};
+  }
   std::vector<uint8_t> ubo(sizeof(head) + prog.uniform_size, 0);
   std::memcpy(ubo.data(), &head, sizeof(head));
   std::copy(rf.uniforms.begin(), rf.uniforms.end(), ubo.begin() + sizeof(head));
@@ -703,8 +715,8 @@ void runtimePass(FxContext& ctx, const FxImage& target, const FRect& area, LoadO
     if (!(prog.input_mask & (1u << i))) continue;
     const auto binding = static_cast<uint8_t>(fx::s_input0 + i);
     const bool given = i < count && inputs[i];
-    pass->bindTexture(binding, given ? inputs[i].texture : ctx.context->getDummyTexture());
-    pass->bindSampler(binding, sampler);
+    pass->bindTexture(binding, data[i] ? data[i] : given ? inputs[i].texture : ctx.context->getDummyTexture());
+    pass->bindSampler(binding, data[i] ? ctx.context->getSampler(FilterMode::Nearest) : sampler);
   }
   pass->draw();
   ctx.cmd->endRenderPass(pass);
@@ -732,6 +744,15 @@ auto runtimeImage(FxContext& ctx, const RuntimeFilter& rf, const FxImage* inputs
 }
 
 } // namespace
+
+void prepareFilterImages(ContextPrivate* context, const ImageFilter* filter) {
+  if (!filter || !context) return;
+  const ImageFilterPrivate& f = *filter->getPrivate();
+  for (const Arc<Image>& image : f.runtime.textures) {
+    if (image) image->getPrivate()->prepare(context, image);
+  }
+  for (const Arc<ImageFilter>& input : f.inputs) prepareFilterImages(context, input.get());
+}
 
 auto evaluateFilter(FxContext& ctx, const ImageFilter* filter, const FxImage& src) -> FxImage {
   if (!filter) return src;

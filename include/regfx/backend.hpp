@@ -617,6 +617,13 @@ public:
   virtual void reset() = 0;
 
   virtual auto isSignaled() -> bool = 0;
+
+  /// Whether wait() would block now: the fence was submitted and the GPU has not reached it.
+  /// Unlike !isSignaled(), a fence never submitted, or reset since, is not pending. Never
+  /// blocks. A backend that cannot tell without the thread its context is current on says no.
+  virtual auto isPending() -> bool {
+    return false;
+  }
 };
 
 class REGFX_API Queue {

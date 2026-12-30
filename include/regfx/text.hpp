@@ -92,13 +92,16 @@ public:
   /// Same for a file, which is mapped rather than read. `path` is UTF-8.
   auto addFontFile(std::string_view path, std::string_view alias = {}) -> size_t;
 
-  /// Indexes the fonts installed on the system. Files are only read when one of their faces is
-  /// actually matched or needed for fallback, so this is cheap.
-  /// Returns the number of faces indexed.
-  auto addSystemFonts() -> size_t;
+  /// Makes the fonts installed on the system available. No font file is opened by this: they
+  /// are indexed the first time a family or a character is asked for that the application's own
+  /// fonts do not have (or by getFamilyNames), and a face is loaded when it is matched. A family
+  /// the application registered hides the system's family of the same name.
+  /// Returns whether the system has any font directory.
+  auto addSystemFonts() -> bool;
 
-  /// Indexes every font file under `directory` (a UTF-8 path, searched recursively) lazily,
-  /// like addSystemFonts().
+  /// Indexes every font file under `directory` (a UTF-8 path, searched recursively): the
+  /// files are opened for their names, and a face is loaded when it is matched. Returns the
+  /// number of faces indexed.
   auto addFontDirectory(std::string_view directory) -> size_t;
 
   /// Families tried, in order, for characters the requested families do not cover (after

@@ -440,6 +440,12 @@ static auto checkResult(DX12DevicePrivate* device, HRESULT hr, const char* call)
 
 /// Device::isLost of `device`.
 static auto isDeviceLost(const DX12DevicePrivate* device) -> bool;
+/// A command list and its allocator, kept until the queue has run the submission that ended at
+/// `value` of the device's retire fence (0: never submitted, let go of now).
+static void retireList(DX12DevicePrivate* device, ComPtr<ID3D12CommandAllocator>&& allocator,
+                       ComPtr<ID3D12GraphicsCommandList>&& list, UINT64 value);
+/// Blocks until the submission that ended at `value` of the retire fence has run.
+static void waitForSubmission(DX12DevicePrivate* device, UINT64 value);
 
 class DX12Resource {
 public:
@@ -622,37 +628,107 @@ public:
   ~DX12ComputePipeline() override = default;
 };
 
+/// The events threads wait for fences with: one per waiting thread, not per fence. A fence may
+/// be waited for on two threads at once (a presenting thread and the one recycling transient
+/// memory), and an auto-reset event shared by both loses a wakeup when one thread's ResetEvent
+/// clears the signal meant for the other.
+///
+/// An event is never closed, a thread that ends hands its event to the next one: a wait that
+/// timed out leaves its SetEventOnCompletion with the fence, which sets the event whenever the
+/// fence gets there -- by then a closed handle may name something else entirely.
+class DX12WaitEvents {
+public:
+  /// The event of the calling thread, or null where none could be made.
+  static auto ofThread() -> HANDLE {
+    struct Slot {
+      HANDLE handle = pool().take();
+      ~Slot() { pool().give(handle); }
+    };
+    static thread_local Slot slot;
+    return slot.handle;
+  }
+
+private:
+  std::mutex mutex;
+  std::vector<HANDLE> idle;
+
+  /// Never destroyed: threads may end, and give their event back, after the statics are gone.
+  static auto pool() -> DX12WaitEvents& {
+    static auto* events = new DX12WaitEvents();
+    return *events;
+  }
+
+  auto take() -> HANDLE {
+    {
+      std::lock_guard lock(mutex);
+      if (!idle.empty()) {
+        HANDLE handle = idle.back();
+        idle.pop_back();
+        return handle;
+      }
+    }
+    HANDLE handle = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (!handle) {
+      std::fprintf(stderr, "regfx d3d12: CreateEvent failed: %lu\n", GetLastError());
+    }
+    return handle;
+  }
+
+  void give(HANDLE handle) {
+    if (!handle) return;
+    std::lock_guard lock(mutex);
+    idle.push_back(handle);
+  }
+};
+
+/// Blocks the calling thread until `fence` has reached `value` or `timeout_ns` has passed
+/// (UINT64_MAX: for as long as it takes). True when the fence got there.
+static auto waitForFenceValue(ID3D12Fence* fence, UINT64 value, uint64_t timeout_ns) -> bool {
+  if (fence->GetCompletedValue() >= value) return true;
+  // Nothing to wait for, and nothing left behind with the fence.
+  if (timeout_ns == 0) return false;
+  const bool forever = timeout_ns == UINT64_MAX;
+  HANDLE event = DX12WaitEvents::ofThread();
+  if (!event) {
+    // Without an event SetEventOnCompletion itself waits, and only without a limit.
+    return forever && SUCCEEDED(fence->SetEventOnCompletion(value, nullptr)) && fence->GetCompletedValue() >= value;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  ResetEvent(event);
+  if (FAILED(fence->SetEventOnCompletion(value, event))) return fence->GetCompletedValue() >= value;
+  for (;;) {
+    DWORD timeout_ms = INFINITE;
+    if (!forever) {
+      const auto elapsed = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+      const uint64_t remaining = elapsed < timeout_ns ? timeout_ns - elapsed : 0;
+      // Rounded up, and never INFINITE (0xFFFFFFFF) by truncation.
+      timeout_ms = static_cast<DWORD>(std::min<uint64_t>(remaining / 1000000 + (remaining % 1000000 != 0 ? 1 : 0), INFINITE - 1));
+    }
+    const DWORD result = WaitForSingleObject(event, timeout_ms);
+    if (fence->GetCompletedValue() >= value) return true;
+    if (result == WAIT_FAILED) {
+      std::fprintf(stderr, "regfx d3d12: WaitForSingleObject failed: %lu\n", GetLastError());
+      return false;
+    }
+    if (result != WAIT_OBJECT_0) return false;
+    // Woken, and not there: that was what an earlier wait of this thread, one that timed out,
+    // left with its fence. Ours is still to come.
+  }
+}
+
 class DX12Fence : public Fence {
 public:
   const DX12DevicePrivate* owner = nullptr;
   ComPtr<ID3D12Fence> fence;
-  HANDLE event = nullptr;
   UINT64 signal_value = 0;
   bool submitted = false;
 
-  ~DX12Fence() override {
-    if (event) {
-      CloseHandle(event);
-    }
-  }
+  ~DX12Fence() override = default;
 
   void wait(uint64_t timeout_ns) final {
     if (!fence || !submitted || isDeviceLost(owner)) return;
-    if (fence->GetCompletedValue() >= signal_value) return;
-    if (!event) {
-      event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-      if (!event) return;
-    }
-    ResetEvent(event);
-    if (FAILED(fence->SetEventOnCompletion(signal_value, event))) return;
-    // Rounded up, and never INFINITE (0xFFFFFFFF) by truncation.
-    DWORD timeout_ms = (timeout_ns == UINT64_MAX)
-        ? INFINITE
-        : static_cast<DWORD>(std::min<uint64_t>(timeout_ns / 1000000 + (timeout_ns % 1000000 != 0 ? 1 : 0), INFINITE - 1));
-    DWORD wait_res = WaitForSingleObject(event, timeout_ms);
-    if (wait_res == WAIT_FAILED) {
-      std::fprintf(stderr, "WaitForSingleObject failed: 0x%08lx\n", GetLastError());
-    }
+    waitForFenceValue(fence.Get(), signal_value, timeout_ns);
   }
 
   void reset() final {
@@ -666,6 +742,10 @@ public:
   /// A fence of a lost device counts as signaled: what it waits for will never run.
   auto isSignaled() -> bool final {
     return submitted && fence && (isDeviceLost(owner) || fence->GetCompletedValue() >= signal_value);
+  }
+
+  auto isPending() -> bool final {
+    return submitted && fence && !isSignaled();
   }
 };
 
@@ -688,6 +768,10 @@ public:
   bool recording = false;
   bool closed = false;  // the last end() closed the list: it may be submitted
   bool pending = false; // counted in pending_lists: opened since it was last submitted
+  /// The retire fence's value signaled behind the last submission of this list (0: none yet).
+  /// Until the fence is there the GPU may still run it: its allocator cannot be reset, nor it
+  /// or the allocator let go of (Direct3D 12 keeps neither alive for the GPU).
+  UINT64 submitted_value = 0;
 #if defined(REGFX_ENABLE_GPU_TRACE)
   // GPU trace (see DX12GpuTrace): null unless it is on.
   DX12GpuTrace* trace = nullptr;
@@ -708,6 +792,9 @@ public:
       recording = false;
     }
     setPending(false);
+    // A buffer may be dropped right after its submit, while the GPU runs it: the allocator
+    // holds the commands, so both wait for the queue like a retired texture does.
+    retireList(owner, std::move(cmd_allocator), std::move(cmd_list), submitted_value);
   }
 
   void setPending(bool value) {
@@ -726,6 +813,8 @@ public:
     closed = false;
     // Before anything is recorded: what is retired from now on may be used by it.
     setPending(true);
+    // The allocator's memory is the last submission's commands: not reset under the GPU.
+    waitForSubmission(owner, submitted_value);
     RG_GPU_TRACE(traceCollect());
     if (!checkResult(owner, cmd_allocator->Reset(), "ID3D12CommandAllocator::Reset")) return;
     if (!checkResult(owner, cmd_list->Reset(cmd_allocator.Get(), nullptr), "ID3D12GraphicsCommandList::Reset")) return;
@@ -1561,14 +1650,11 @@ public:
   ComPtr<ID3D12CommandQueue> command_queue;
   ComPtr<ID3D12Fence> wait_fence;
   UINT64 wait_value = 0;
-  HANDLE wait_event = nullptr;
+  /// waitIdle may be called on several threads: its fence is made, and signaled, by one at a time.
+  std::mutex wait_mutex;
   DX12DevicePrivate* owner = nullptr;
 
-  ~DX12Queue() override {
-    if (wait_event) {
-      CloseHandle(wait_event);
-    }
-  }
+  ~DX12Queue() override = default;
 
   void submit(CommandBuffer* command_buffer_ptr, Fence* fence_ptr) final {
     auto* command_buffer = DynamicCast<DX12CommandBuffer>(command_buffer_ptr);
@@ -1593,26 +1679,25 @@ public:
 
   void waitIdle() final {
     if (!isDeviceLost(owner)) {
-      if (!wait_fence) {
-        ComPtr<ID3D12Device> device;
-        if (SUCCEEDED(command_queue->GetDevice(IID_PPV_ARGS(&device))) &&
-            !checkResult(owner, device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&wait_fence)), "ID3D12Device::CreateFence")) {
-          wait_fence.Reset();
+      ID3D12Fence* fence = nullptr;
+      UINT64 value = 0;
+      {
+        std::lock_guard lock(wait_mutex);
+        if (!wait_fence) {
+          ComPtr<ID3D12Device> device;
+          if (SUCCEEDED(command_queue->GetDevice(IID_PPV_ARGS(&device))) &&
+              !checkResult(owner, device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&wait_fence)), "ID3D12Device::CreateFence")) {
+            wait_fence.Reset();
+          }
+        }
+        // (A value that was not signaled is not handed out: nothing would ever reach it.)
+        if (wait_fence && checkResult(owner, command_queue->Signal(wait_fence.Get(), wait_value + 1), "ID3D12CommandQueue::Signal")) {
+          fence = wait_fence.Get();
+          value = ++wait_value;
         }
       }
-      if (!wait_event) {
-        wait_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-      }
-      const UINT64 value = ++wait_value;
-      if (wait_fence && checkResult(owner, command_queue->Signal(wait_fence.Get(), value), "ID3D12CommandQueue::Signal") &&
-          wait_fence->GetCompletedValue() < value) {
-        // Without an event, SetEventOnCompletion itself waits.
-        if (wait_event) {
-          ResetEvent(wait_event);
-        }
-        if (SUCCEEDED(wait_fence->SetEventOnCompletion(value, wait_event)) && wait_event) {
-          WaitForSingleObject(wait_event, INFINITE);
-        }
+      if (fence) {
+        waitForFenceValue(fence, value, UINT64_MAX);
       }
     }
     collectRetired(owner);
@@ -1671,6 +1756,9 @@ public:
     DX12DescriptorAllocation dsv;
     UINT64 value = 0; // of retire_fence; 0 until the lists being recorded when it was retired are submitted
     DX12DescriptorAllocation sampler;
+    // A command list and its allocator (DX12CommandBuffer let go of after a submit).
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
   };
   /// Resources are let go of on whatever thread the application drops them.
   std::mutex retire_mutex;
@@ -1711,6 +1799,24 @@ public:
   void collectRetired() {
     std::lock_guard lock(retire_mutex);
     collectRetiredLocked();
+  }
+
+  void retireList(ComPtr<ID3D12CommandAllocator>&& allocator, ComPtr<ID3D12GraphicsCommandList>&& list, UINT64 value) {
+    std::lock_guard lock(retire_mutex);
+    collectRetiredLocked();
+    if (value != 0 && retire_fence && !lost.load(std::memory_order_acquire) && retire_fence->GetCompletedValue() < value) {
+      Retired r;
+      r.value = value;
+      r.allocator = std::move(allocator);
+      r.list = std::move(list);
+      retired.push_back(std::move(r));
+    }
+    // Otherwise it has run (or nothing runs any more): the ComPtrs let go of them here.
+  }
+
+  void waitForSubmission(UINT64 value) {
+    if (value == 0 || !retire_fence || lost.load(std::memory_order_acquire)) return;
+    waitForFenceValue(retire_fence.Get(), value, UINT64_MAX);
   }
 
   /// `sampler`: a slot of the shader-visible sampler heap. Like an SRV, a recorded or running
@@ -1754,6 +1860,7 @@ public:
     if (retire_fence && !lost.load(std::memory_order_acquire) &&
         checkResult(this, queue->Signal(retire_fence.Get(), retire_value + 1), "ID3D12CommandQueue::Signal")) {
       retire_value++;
+      command_buffer->submitted_value = retire_value;
       // What waited for the lists being recorded: those are all submitted now.
       if (pending_lists.load(std::memory_order_acquire) == 0) {
         for (Retired& r : retired) {
@@ -1822,6 +1929,15 @@ static void collectRetired(DX12DevicePrivate* device) {
   if (device) {
     device->collectRetired();
   }
+}
+
+static void retireList(DX12DevicePrivate* device, ComPtr<ID3D12CommandAllocator>&& allocator,
+                       ComPtr<ID3D12GraphicsCommandList>&& list, UINT64 value) {
+  if (device) device->retireList(std::move(allocator), std::move(list), value);
+}
+
+static void waitForSubmission(DX12DevicePrivate* device, UINT64 value) {
+  if (device) device->waitForSubmission(value);
 }
 
 static void executeList(DX12DevicePrivate* device, DX12CommandBuffer* command_buffer, DX12Fence* fence) {
@@ -2660,12 +2776,6 @@ auto DX12Device::createFence() -> Arc<Fence> {
     return nullptr;
   }
 
-  fence->event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-  if (!fence->event) {
-    std::fprintf(stderr, "regfx d3d12: CreateEvent failed: %lu\n", GetLastError());
-    return nullptr;
-  }
-
   return fence;
 }
 
@@ -2731,8 +2841,8 @@ auto DX12Device::createCommandBuffer() -> Arc<CommandBuffer> {
 }
 
 void DX12Device::waitForAllFences(std::span<Fence*> fences, uint64_t timeout_ns) {
-  // All of them, so one after another against a common deadline. (DX12Fence::wait makes the
-  // event of a fence that was never waited for, and takes one that is already signaled.)
+  // All of them, so one after another against a common deadline. (DX12Fence::wait takes one
+  // that is already signaled.)
   const auto start = std::chrono::steady_clock::now();
   for (Fence* f : fences) {
     auto* fence = DynamicCast<DX12Fence>(f);

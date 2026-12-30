@@ -286,6 +286,13 @@ public:
 
   auto getAtlasPage(AtlasMode mode, uint8_t page) const -> Arc<Texture>;
 
+  /// Moves the manager to `device`, the one it was on having been lost (Device::isLost): the
+  /// glyph atlases start over there, and every glyph is rasterized again when it is next drawn.
+  /// Typefaces, collections and paragraphs made through the manager stay as they are. Call it
+  /// while the old device still exists, between recordings; then give the manager to the
+  /// Context made on `device` (Context::setFontManager).
+  void resetDevice(Device* device);
+
   /// Records the upload of the glyphs rasterized since the last call, and ends the manager's
   /// frame: a Glyph (its atlas page above all) is to be asked for again after it, not kept.
   /// A Context does this for the manager it was given; call it yourself only without one.

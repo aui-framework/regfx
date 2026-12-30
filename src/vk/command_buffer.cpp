@@ -174,10 +174,20 @@ void VKRenderPassEncoder::draw() {
     }
   }
 
+  const VKRenderProgram& program = *pipeline->program;
+  // Instances are found by firstInstance from where the buffer is bound: the binding is the
+  // offset's remainder by the stride, so instances written anywhere in a buffer at offsets
+  // that differ by whole instances - most batches of a segment - do not bind it again.
+  uint32_t first_instance = 0;
   if (instance_buffer.buffer) {
     auto* ib = DynamicCast<VKBuffer>(instance_buffer.buffer.get());
     if (!ib) return;
     VkDeviceSize offset = instance_buffer.range.offset;
+    const uint32_t stride = program.bindings.size() > 1 ? program.bindings[1].stride : 0;
+    if (stride != 0) {
+      first_instance = static_cast<uint32_t>(offset / stride);
+      offset %= stride;
+    }
     if (ib->buffer != applied_instance_buffer || offset != applied_instance_offset) {
       applied_instance_buffer = ib->buffer;
       applied_instance_offset = offset;
@@ -198,7 +208,6 @@ void VKRenderPassEncoder::draw() {
     }
   }
 
-  const VKRenderProgram& program = *pipeline->program;
   if (program.descriptor_set_layout != VK_NULL_HANDLE) {
     const bool dynamic_uniforms = program.uniform_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     // The bound set still holds if nothing it is made of was bound since and the program
@@ -236,9 +245,9 @@ void VKRenderPassEncoder::draw() {
   if (command_encoder.trace && command_encoder.trace->skips(program.label)) return;
 #endif
   if (index_type == IndexType::None) {
-    vk.vkCmdDraw(cmd, element_count, instance_count > 0 ? instance_count : 1, 0, 0);
+    vk.vkCmdDraw(cmd, element_count, instance_count > 0 ? instance_count : 1, 0, first_instance);
   } else {
-    vk.vkCmdDrawIndexed(cmd, element_count, instance_count > 0 ? instance_count : 1, 0, 0, 0);
+    vk.vkCmdDrawIndexed(cmd, element_count, instance_count > 0 ? instance_count : 1, 0, 0, first_instance);
   }
 #if defined(REGFX_ENABLE_GPU_TRACE)
   command_encoder.traceDraw(program.label, instance_count > 0 ? instance_count : 1);

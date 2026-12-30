@@ -39,7 +39,7 @@ techniques, [ROADMAP.md](ROADMAP.md) what is planned.
 |------|------|
 | Shapes | Rects, rounded rects, circles, strokes and borders as signed-distance shapes with anisotropic anti-aliasing; CSS box shadows in closed form, one pass |
 | Paths | Fills, strokes and dashes with sparse-tile analytic coverage, path clips |
-| Paint | Solid colours, linear / radial gradients, Porter-Duff blend modes, colour filters, colour spaces |
+| Paint | Solid colours, linear / radial gradients, Porter-Duff blend modes, colour filters, colour spaces; HDR output (scRGB, PQ, HLG) with SDR white at a reference level and HDR pictures tone mapped into the output's headroom (`SurfaceProps::hdr_headroom`, `Canvas::limitHeadroom`) |
 | Layers | `saveLayer` with alpha, blend mode, blur, morphology and runtime effects |
 | Images | Raster images, rects, rounded rects, nine-patch, tiling, sampling options |
 | SVG | Documents drawn as GPU paths (`SvgRendering::Paths`, the default) or rasterized by lunasvg |
@@ -160,7 +160,7 @@ FreeType, HarfBuzz) findable by the consumer.
 | `REGFX_IMGUI` | off | the Dear ImGui backend |
 | `REGFX_COMPILER` | off | `rgshader`, the shader compiler (needs DXC) |
 | `REGFX_EXAMPLES`, `REGFX_TESTS`, `REGFX_INSTALL` | on when top-level | example, tests, install rules |
-| `REGFX_EXTERNAL_FREETYPE`, `REGFX_EXTERNAL_HARFBUZZ` | off | use `external::freetype` / `external::harfbuzz` targets you define |
+| `REGFX_PNG` | on | FreeType with libpng and zlib, for the color bitmaps of sbix and CBDT emoji fonts (Apple Color Emoji, Noto Color Emoji) |
 | `REGFX_ENABLE_TRACY` | off | Tracy CPU zones |
 | `REGFX_GPU_TRACE` | off | per-pass GPU times (Direct3D 12, Vulkan), switched on at run time by the `REGFX_GPU_TRACE` environment variable |
 
@@ -213,7 +213,7 @@ regfx has no locks of its own around its caches; these are the rules the code re
 
 ```cpp
 auto fonts = regfx::FontCollection::Create(font_manager);
-fonts->addSystemFonts();                        // lazy: files are read only when used
+fonts->addSystemFonts();                        // no file is opened until your own fonts lack something
 
 regfx::ParagraphStyle ps;
 ps.text_style.font_families = {"Inter", "sans-serif"};
@@ -401,7 +401,7 @@ ctest --test-dir build --output-on-failure
 |-------|-------|----------|
 | `unit` | CPU only | text, path rasterizer, atlas, video math, Vulkan bindings and synchronization |
 | `package` | CPU only | the installed CMake package |
-| `gpu` | a GPU (D3D12; Vulkan and OpenGL for the comparison; WebGPU against Vulkan with `REGFX_GPU_WEBGPU`) | GM scenes, backend comparison, `regfx_webgpu_compare` (which also checks object lifetime at shutdown), `regfx_gl_formats` (pixel formats on OpenGL ES and OpenGL through EGL) |
+| `gpu` | a GPU (D3D12; Vulkan and OpenGL for the comparison; WebGPU against Vulkan with `REGFX_GPU_WEBGPU`) | GM scenes, backend comparison, `regfx_webgpu_compare` (which also checks object lifetime at shutdown), `regfx_gl_formats` (pixel formats on OpenGL ES and OpenGL through EGL), `regfx_hdr_output` (scRGB gain, PQ encode and the headroom tone map, through EGL) |
 
 Select one with `ctest -L <label>`. To run Vulkan on SwiftShader, set
 `VK_LAYER_PATH=vk_swiftshader_icd.json`.

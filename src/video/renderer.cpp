@@ -77,6 +77,12 @@ void packedRGBA(Frame& frame, Arc<Texture> rgba, bool use_alpha) {
 auto resolveColor(const Frame& frame) -> std::pair<ColorSpace, ColorRepr> {
   ColorSpace c = frame.color;
   ColorRepr r = frame.repr;
+  if (frame.dolby_vision) {
+    c.primaries = Primaries::BT2020;
+    c.transfer = Transfer::PQ;
+    r.matrix = Matrix::ICtCp; // What the curves give is closest to
+    r.range = Range::Full;
+  }
   const Size size = frame.size();
   const bool hdr = c.transfer == Transfer::PQ || c.transfer == Transfer::HLG;
 
@@ -134,6 +140,8 @@ namespace {
 
 constexpr PixelFormat INTERMEDIATE_FORMAT = PixelFormat::R16G16B16A16Float;
 constexpr uint32_t POOL_EVICT_AFTER = 8;
+// White over black of an SDR display, as BT.1886 displays are taken to have.
+constexpr double SDR_CONTRAST = 1000.0;
 
 auto toF4(double x, double y = 0.0, double z = 0.0, double w = 0.0) -> f4 {
   return {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), static_cast<float>(w)};
@@ -205,21 +213,22 @@ auto lightSpace(ScalingLight light) -> int32_t {
   }
 }
 
+// The brightest the stream gets, whatever the frame.
 auto sourcePeakNits(const HdrMetadata& hdr, Transfer trc, double hlg_peak) -> double {
   if (trc == Transfer::Linear) {
     // Linear light has no ceiling of its own: extended range content (an HDR frame already
     // linearized, scRGB) is as bright as its metadata says, and SDR without any.
-    const double peak = hdr.scene_max > 0.0f ? hdr.scene_max : (hdr.max_cll > 0.0f ? hdr.max_cll : hdr.max_luma);
+    const double peak = hdr.max_cll > 0.0f ? hdr.max_cll : (hdr.max_luma > 0.0f ? hdr.max_luma : hdr.scene_max);
     return std::clamp(peak, SDR_WHITE_NITS, PQ_MAX_NITS);
   }
   if (!isHdr(trc)) return SDR_WHITE_NITS;
   double peak = nominalPeak(trc) * SDR_WHITE_NITS;
-  if (hdr.scene_max > 0.0f) {
-    peak = hdr.scene_max;
-  } else if (hdr.max_cll > 0.0f) {
+  if (hdr.max_cll > 0.0f) {
     peak = hdr.max_cll;
   } else if (hdr.max_luma > 0.0f) {
     peak = hdr.max_luma;
+  } else if (hdr.scene_max > 0.0f) {
+    peak = hdr.scene_max;
   } else if (trc == Transfer::PQ) {
     peak = 1000.0;
   } else if (trc == Transfer::HLG) {
@@ -240,6 +249,59 @@ auto targetPeakNits(const Target& target, Transfer trc, double hlg_peak) -> doub
     peak = nominalPeak(trc) * SDR_WHITE_NITS;
   }
   return std::clamp(peak, 1.0, PQ_MAX_NITS);
+}
+
+auto toMat3(const float (&m)[3][3]) -> Mat3 {
+  Mat3 out;
+  for (int i = 0; i < 3; i++) {
+    for (int j = 0; j < 3; j++) out.m[i][j] = m[i][j];
+  }
+  return out;
+}
+
+void setDolbyVision(DolbyVisionUBO& u, const DolbyVision& in, const RawPrimaries& src_prim) {
+  constexpr float UNREACHABLE = 2.0f; // Above any sample
+  for (int c = 0; c < 3; c++) {
+    const DolbyVision::Curve& curve = in.curves[c];
+    const int pivots = std::clamp<int>(curve.num_pivots, 0, 9);
+    // The last pivot bounds the samples and starts no piece.
+    float inner[12];
+    for (int i = 0; i < 12; i++) inner[i] = i + 1 < pivots ? curve.pivots[i] : UNREACHABLE;
+    if (pivots < 2) inner[0] = 0.0f;
+    for (int i = 0; i < 3; i++) {
+      u.pivots[c * 3 + i] = {inner[i * 4], inner[i * 4 + 1], inner[i * 4 + 2], inner[i * 4 + 3]};
+    }
+    (&u.range.x)[c] = pivots < 2 ? 1.0f : curve.pivots[pivots - 1];
+    if (pivots < 2) u.pieces[c * 8] = {0.0f, 1.0f, 0.0f, 0.0f};
+    for (int i = 0; i + 1 < pivots; i++) {
+      const DolbyVision::Piece& piece = curve.pieces[i];
+      const int order = std::min<int>(piece.mmr_order, 3);
+      if (order == 0) {
+        u.pieces[c * 8 + i] = {piece.polynomial[0], piece.polynomial[1], piece.polynomial[2], 0.0f};
+        continue;
+      }
+      u.pieces[c * 8 + i] = {piece.mmr_constant, 0.0f, 0.0f, static_cast<float>(order)};
+      for (int k = 0; k < order; k++) {
+        const float* m = piece.mmr[k];
+        f4* row = &u.mmr[((c * 8 + i) * 3 + k) * 2];
+        row[0] = {m[0], m[1], m[2], 0.0f};
+        row[1] = {m[3], m[4], m[5], m[6]};
+      }
+    }
+  }
+
+  u.decode.mode.x = DECODE_DOLBY_VISION;
+  double offset[3];
+  for (int i = 0; i < 3; i++) {
+    offset[i] = 0.0;
+    for (int j = 0; j < 3; j++) offset[i] -= static_cast<double>(in.nonlinear[i][j]) * in.nonlinear_offset[j];
+  }
+  setRows(u.decode.itp_to_lms, toMat3(in.nonlinear), offset);
+  // The Hunt-Pointer-Estevez cone response to BT.2020: bt2020ToLms() without its crosstalk.
+  constexpr Mat3 LMS_TO_BT2020 = {{{3.06439677, -2.16596123, 0.10155741},
+                                   {-0.65613131, 1.78556941, -0.12943951},
+                                   {0.01736063, -0.04724453, 1.02988947}}};
+  setRows(u.decode.lms_to_rgb, primariesConversion(rawPrimaries(Primaries::BT2020), src_prim) * LMS_TO_BT2020 * toMat3(in.linear));
 }
 
 auto halfBytes(std::span<const float> values) -> std::vector<uint8_t> {
@@ -286,6 +348,9 @@ public:
   bool is_gl = false;
 
   Arc<Program> prog_decode;
+  Arc<Program> prog_decode_dovi; // Loaded for the first frame that needs it
+  bool decode_dovi_tried = false;
+  Resources resources = {};
   Arc<Program> prog_ortho;
   Arc<Program> prog_polar;
   Arc<Program> prog_peak;
@@ -299,11 +364,18 @@ public:
   LutSlot lut_v;
   LutSlot lut_polar;
 
-  Arc<Texture> peak_state[2];
-  int peak_current = 0;
-  bool peak_reset = true;
+  PeakHistory own_peak_history;
 
   FrameInfo info = {};
+
+  auto loadDecodeDovi() -> bool {
+    if (!decode_dovi_tried) {
+      decode_dovi_tried = true;
+      prog_decode_dovi = ctx->createRenderProgram(resources, error, "video_quad.vert.rgsh",
+                                                                "video_decode_dovi.frag.rgsh", "video_decode_dovi");
+    }
+    return prog_decode_dovi != nullptr;
+  }
 
   void report(std::string_view msg) const {
     if (error.proc) {
@@ -399,8 +471,8 @@ public:
     return &lut_chroma;
   }
 
-  auto ensurePeakState() -> bool {
-    for (auto& s : peak_state) {
+  auto ensurePeakState(PeakHistory& history) -> bool {
+    for (auto& s : history.state_) {
       if (s) continue;
       TextureDesc desc;
       desc.size = {1, 1};
@@ -409,7 +481,7 @@ public:
       desc.label = "video_peak_state";
       s = device->createTexture(desc);
       if (!s) return false;
-      peak_reset = true;
+      history.fresh_ = true;
     }
     return true;
   }
@@ -520,6 +592,13 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
   const Size src_size = frame.size();
   if (src_size.width == 0 || src_size.height == 0) return false;
 
+  if (frame.dolby_vision && !loadDecodeDovi()) {
+    report("video: Dolby Vision frame drawn as its base layer, video_decode_dovi.frag.rgsh is not in resources");
+    Frame base = frame;
+    base.dolby_vision = nullptr;
+    return render(cmd, base, target, params);
+  }
+
   render_index++;
   auto [color, repr] = resolveColor(frame);
   const SigmoidParams& sig = params.sigmoid;
@@ -537,6 +616,7 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
   const float src_hlg_peak = src_trc == Transfer::HLG && color.hdr.max_luma > 0.0f ? std::clamp(color.hdr.max_luma, 100.0f, 10000.0f) : 1000.0f;
   const float dst_hlg_peak = dst_trc == Transfer::HLG && target.peak_luma > 0.0f ? std::clamp(target.peak_luma, 100.0f, 10000.0f) : 1000.0f;
   const double src_peak_nits = sourcePeakNits(color.hdr, src_trc, src_hlg_peak);
+  const bool scene_known = color.hdr.scene_max > 0.0f;
   const double dst_peak_nits = targetPeakNits(target, dst_trc, dst_hlg_peak);
   // A linear source or target is HDR when it reaches above SDR white.
   const bool src_hdr = isHdr(src_trc) || src_peak_nits > SDR_WHITE_NITS * 1.005;
@@ -581,7 +661,7 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
   const ColorMapParams& cm = params.color_map;
   // The black level stays below the peak: the tone curve needs a range to map.
   const double src_min_nits = src_hdr ? std::clamp(static_cast<double>(color.hdr.min_luma), 0.0, src_peak_nits * 0.5) : 0.0;
-  const double dst_min_nits = std::clamp(static_cast<double>(target.min_luma), 0.0, dst_peak_nits * 0.5);
+  double dst_min_nits = std::clamp(static_cast<double>(target.min_luma), 0.0, dst_peak_nits * 0.5);
 
   const bool needs_compress = src_peak_nits > dst_peak_nits * 1.005;
   const bool needs_expand = cm.inverse_tone_mapping && src_peak_nits * 1.005 < dst_peak_nits;
@@ -601,7 +681,11 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
       default: break;
     }
   }
-  const bool peak_detect = tone_active && needs_compress && src_hdr && cm.peak_detect.enabled;
+  // An SDR display that does not say has a black of a thousandth of its white. The spline fits the
+  // shadows in above it; mapped as if it were 0 they are lost in it.
+  const bool black_point = tone_active && tm == ToneMapping::Spline && !dst_hdr && target.min_luma <= 0.0f;
+  if (black_point) dst_min_nits = dst_peak_nits / SDR_CONTRAST;
+  const bool peak_detect = tone_active && needs_compress && src_hdr && cm.peak_detect.enabled && !scene_known;
 
   const bool src_wider = !gamutContains(dst_prim, gamut_prim);
   GamutMapping gamut = cm.gamut_mapping;
@@ -609,10 +693,17 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
     gamut = GamutMapping::Clip;
   }
 
+  // Whether to tone map is the stream's peak to say, so that a dark scene does not switch it off. The
+  // curve is the frame's own, down to one that has nothing to compress.
+  const double curve_floor_nits = std::max(static_cast<double>(cm.peak_detect.minimum_peak) * SDR_WHITE_NITS, dst_peak_nits);
+  const double curve_peak_nits = scene_known && needs_compress
+                                     ? std::clamp(static_cast<double>(color.hdr.scene_max), std::min(curve_floor_nits, src_peak_nits), src_peak_nits)
+                                     : src_peak_nits;
+
   info.color = color;
   info.repr = repr;
   info.chroma_location = frame.chroma_location == ChromaLocation::Unknown ? ChromaLocation::Left : frame.chroma_location;
-  info.src_peak_nits = static_cast<float>(src_peak_nits);
+  info.src_peak_nits = static_cast<float>(curve_peak_nits);
   info.dst_peak_nits = static_cast<float>(dst_peak_nits);
   info.tone_mapping = tone_active ? tm : ToneMapping::Clip;
   info.scaled = use_scaler;
@@ -630,7 +721,8 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
   }
   {
     const int bits = repr.bit_depth > 0 ? repr.bit_depth : std::max(8, containerBits(frame.planes[0].texture->getDesc().pixel_format));
-    DecodeUBO u = {};
+    DolbyVisionUBO dv = {};
+    DecodeUBO& u = dv.decode;
     bool has_alpha = false;
     const ChromaLocation loc = info.chroma_location;
 
@@ -710,9 +802,16 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
     const RawPrimaries bt2020 = rawPrimaries(Primaries::BT2020);
     setRows(u.lms_to_rgb, primariesConversion(bt2020, src_prim) * bt2020ToLms().inverse());
 
+    const DolbyVision* reshape = frame.dolby_vision.get();
+    if (reshape != nullptr) setDolbyVision(dv, *reshape, src_prim);
+
     PassTarget t = intermediate(decoded, static_cast<float>(src_size.width), static_cast<float>(src_size.height));
-    runPass(cmd, prog_decode, t, [&](RenderPassEncoder* pass) {
-      pass->bindUniform(BIND_FRAGMENT_UBO, ubuf.emplaceUniform(u));
+    runPass(cmd, reshape != nullptr ? prog_decode_dovi : prog_decode, t, [&](RenderPassEncoder* pass) {
+      if (reshape != nullptr) {
+        pass->bindUniform(BIND_FRAGMENT_UBO, ubuf.emplaceUniform(dv));
+      } else {
+        pass->bindUniform(BIND_FRAGMENT_UBO, ubuf.emplaceUniform(u));
+      }
       const uint8_t binds[4] = {BIND_TEX0, BIND_TEX1, BIND_TEX2, BIND_TEX3};
       for (uint8_t i = 0; i < 4; i++) {
         pass->bindTexture(binds[i], i < frame.num_planes ? frame.planes[i].texture : ctx->getDummyTexture());
@@ -725,7 +824,9 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
 
   // Peak detection
   bool peak_valid = false;
-  if (peak_detect && ensurePeakState()) {
+  PeakHistory& peak_history = params.peak_history != nullptr ? *params.peak_history : own_peak_history;
+  if (scene_known) peak_history.reset(); // Of frames before the ones that say themselves
+  if (peak_detect && ensurePeakState(peak_history)) {
     const int rx0 = std::clamp(static_cast<int>(std::floor(crop.x0)), 0, static_cast<int>(src_size.width) - 1);
     const int ry0 = std::clamp(static_cast<int>(std::floor(crop.y0)), 0, static_cast<int>(src_size.height) - 1);
     const int rx1 = std::clamp(static_cast<int>(std::ceil(crop.x1)), rx0 + 1, static_cast<int>(src_size.width));
@@ -770,19 +871,19 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
     }
 
     if (reduced) {
-      const int next = peak_current ^ 1;
+      const int next = peak_history.current_ ^ 1;
       PeakUBO u = base;
-      u.mode = {2, space, static_cast<int32_t>(src_trc), peak_reset ? 1 : 0};
+      u.mode = {2, space, static_cast<int32_t>(src_trc), peak_history.fresh_ ? 1 : 0};
       u.src_size = toF4(1, 1, 1, 1);
-      runPass(cmd, prog_peak, intermediate(peak_state[next], 1.0f, 1.0f), [&](RenderPassEncoder* pass) {
+      runPass(cmd, prog_peak, intermediate(peak_history.state_[next], 1.0f, 1.0f), [&](RenderPassEncoder* pass) {
         pass->bindUniform(BIND_FRAGMENT_UBO, ubuf.emplaceUniform(u));
         pass->bindTexture(BIND_TEX0, cur);
         pass->bindSampler(BIND_TEX0, sampler_nearest);
-        pass->bindTexture(BIND_TEX1, peak_state[peak_current]);
+        pass->bindTexture(BIND_TEX1, peak_history.state_[peak_history.current_]);
         pass->bindSampler(BIND_TEX1, sampler_nearest);
       });
-      peak_current = next;
-      peak_reset = false;
+      peak_history.current_ = next;
+      peak_history.fresh_ = false;
       peak_valid = true;
     } else {
       report("video: failed to allocate peak detection resources");
@@ -894,6 +995,9 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
     if (src_wider) {
       flags |= OUT_FLAG_SRC_GAMUT_WIDER;
     }
+    if (black_point) {
+      flags |= OUT_FLAG_BLACK_POINT;
+    }
     u.spaces = {space, static_cast<int32_t>(src_trc), static_cast<int32_t>(dst_trc), flags};
 
     const int dither = params.dithering ? ditherBits(target.texture->getDesc().pixel_format) : 0;
@@ -914,11 +1018,10 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
     setRows(u.dst_to_lms, to_lms * primariesConversion(dst_prim, bt2020));
     setRows(u.lms_to_src, primariesConversion(bt2020, gamut_prim) * from_lms);
 
-    u.tone = toF4(pqEncode(src_min_nits), pqEncode(src_peak_nits), pqEncode(dst_min_nits), pqEncode(dst_peak_nits));
-    const double scene_avg = color.hdr.scene_avg > 0.0f ? pqEncode(color.hdr.scene_avg) : 0.0;
+    u.tone = toF4(pqEncode(src_min_nits), pqEncode(curve_peak_nits), pqEncode(dst_min_nits), pqEncode(dst_peak_nits));
+    const double scene_avg = color.hdr.scene_avg > 0.0f ? pqEncode(std::min(static_cast<double>(color.hdr.scene_avg), curve_peak_nits)) : 0.0;
     u.tone2 = toF4(tm_param, scene_avg, cm.saturation, std::clamp(cm.perceptual_knee, 0.0f, 0.99f));
-    const double floor_nits = std::max(static_cast<double>(cm.peak_detect.minimum_peak) * SDR_WHITE_NITS, dst_peak_nits);
-    u.peak = toF4(pqEncode(std::min(floor_nits, src_peak_nits)), pqEncode(src_peak_nits), dst_peak_nits / SDR_WHITE_NITS,
+    u.peak = toF4(pqEncode(std::min(curve_floor_nits, src_peak_nits)), pqEncode(src_peak_nits), dst_peak_nits / SDR_WHITE_NITS,
                   std::clamp(cm.highlight_saturation, 0.0f, 1.0f));
 
     PassTarget t;
@@ -936,7 +1039,7 @@ auto RendererPrivate::render(CommandBuffer* cmd, const Frame& frame, const Targe
     // Hardware bilinear whenever the remaining mapping is not 1:1 (fast path or scaler failure).
     const bool linear_fetch = map_sx != 1.0 || map_sy != 1.0 || std::round(map_ox) != map_ox || std::round(map_oy) != map_oy;
     Arc<Texture> src = scaled;
-    Arc<Texture> state = (flags & OUT_FLAG_PEAK_DETECT) ? peak_state[peak_current] : ctx->getDummyTexture();
+    Arc<Texture> state = (flags & OUT_FLAG_PEAK_DETECT) ? peak_history.state_[peak_history.current_] : ctx->getDummyTexture();
     runPass(cmd, prog_output, t, [&](RenderPassEncoder* pass) {
       pass->bindUniform(BIND_FRAGMENT_UBO, ubuf.emplaceUniform(u));
       pass->bindTexture(BIND_TEX0, src);
@@ -962,6 +1065,7 @@ auto Renderer::Create(Context* context, Resources resources, ErrorCallback error
   p->ctx = context->getPrivate();
   p->device = context->getDevice();
   p->error = error_callback;
+  p->resources = resources;
   const BackendType bt = p->device->getBackendType();
   p->is_gl = bt == BackendType::OpenGL || bt == BackendType::OpenGLES;
 
@@ -984,8 +1088,12 @@ auto Renderer::render(CommandBuffer* cmd, const Frame& frame, const Target& targ
   return pimpl->render(cmd, frame, target, params);
 }
 
+auto Renderer::canReshape() -> bool {
+  return pimpl->loadDecodeDovi();
+}
+
 void Renderer::resetState() {
-  pimpl->peak_reset = true;
+  pimpl->own_peak_history.reset();
 }
 
 auto Renderer::lastFrameInfo() const -> const FrameInfo& {
@@ -998,9 +1106,7 @@ void Renderer::releaseCaches() {
   pimpl->lut_h = {};
   pimpl->lut_v = {};
   pimpl->lut_polar = {};
-  pimpl->peak_state[0] = nullptr;
-  pimpl->peak_state[1] = nullptr;
-  pimpl->peak_reset = true;
+  pimpl->own_peak_history = {};
 }
 
 } // namespace regfx::video

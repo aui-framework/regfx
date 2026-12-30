@@ -22,6 +22,13 @@ class Image;
 
 class TransientBufferPrivate;
 
+/// How many frames the memory of a frame lasts (uniforms, vertices, indices, uploads; what a
+/// frame let go of): what was written in a frame is written over in the frame that many
+/// Context::resetTransientsBuffers() later. The context counts frames and knows nothing of the
+/// GPU, so it is the caller that sees to it that the GPU has run a frame by then; see
+/// Context::resetTransientsBuffers().
+inline constexpr uint8_t TRANSIENT_FRAME_SLOTS = 3;
+
 class REGFX_API TransientBuffer {
 private:
   TransientBufferPrivate* pimpl;
@@ -139,6 +146,11 @@ public:
   /// hold it; nothing to do for an image already uploaded or wrapping a texture.
   auto prepareImage(const Arc<Image>& image) -> bool;
 
+  /// prepareImage, answering with the texture the image is drawn from: made now, and filled by
+  /// the next frame encoded with this context. For a texture sampled through a Picture (a
+  /// TextureFill) by that frame. Null if the device cannot hold the image.
+  auto prepareImageTexture(const Arc<Image>& image) -> Arc<Texture>;
+
   auto getDevice() const -> Device*;
 
   void setFontManager(FontManager* ftmgr);
@@ -174,6 +186,13 @@ public:
   void processEvents();
 
   /// Ends the frame: the transient buffers and pooled render targets are recycled.
+  ///
+  /// The memory the next frame writes is that of the frame TRANSIENT_FRAME_SLOTS calls ago,
+  /// whether or not the GPU has run that frame: the caller waits for it first. One swapchain
+  /// that waits for its frame before last does so already. Several that draw with one
+  /// context do not: each waits for its own frames, and that many frames of the others go by
+  /// meanwhile, so they wait here for the frames that wrote the slot that comes round,
+  /// whichever of them drew those.
   void resetTransientsBuffers();
 
   /// Lets go, at once, of everything that is only kept to make the next frame cheaper: pooled

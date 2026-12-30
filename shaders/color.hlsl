@@ -45,6 +45,22 @@ float3 fromLinear(float3 x, float4 tf0, float4 tf1) {
     return tfParametricFromLinear(x, tf0, tf1);
 }
 
+// Fits linear light (1.0 = SDR white) into `target` multiples of SDR white, from content that
+// reaches `content` of them (0: not known). regfx::ToneMapHeadroom is the same on the CPU, and
+// the reference for it: identity up to a knee at 80% of the target, then the brightest channel
+// along x / (1 + x * (1/out - 1/in)), all three channels scaled alike.
+float3 toneMapHeadroom(float3 c, float content, float target) {
+    if (!(target > 0.0) || (content > 0.0 && content <= target)) return c;
+    float m = max(max(c.r, c.g), c.b);
+    float knee = 0.8 * target;
+    if (!(m > knee)) return c;
+    float range_out = target - knee;
+    float inv_in = content > 0.0 ? 1.0 / (content - knee) : 0.0;
+    float x = m - knee;
+    float mapped = knee + x / (1.0 + x * (1.0 / range_out - inv_in));
+    return c * (mapped / m);
+}
+
 float4 unpremul(float4 c) {
     return c.a > 0.0 ? float4(c.rgb / c.a, c.a) : float4(0.0, 0.0, 0.0, 0.0);
 }

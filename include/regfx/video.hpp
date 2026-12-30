@@ -4,6 +4,7 @@
 // Linear light is normalized so that 1.0 == SDR reference white (203 nits).
 
 #include <array>
+#include <memory>
 #include <optional>
 #include <regfx/backend.hpp>
 #include <regfx/context.hpp>
@@ -99,7 +100,9 @@ struct REGFX_API HdrMetadata {
   float max_luma = 0.0f;
   float max_cll = 0.0f;
   float max_fall = 0.0f;
-  float scene_max = 0.0f; // Dynamic metadata, preferred over static values
+  // Dynamic metadata: the peak and the average of this very frame. The tone curve is fitted to them
+  // and peak detection has nothing left to do.
+  float scene_max = 0.0f;
   float scene_avg = 0.0f;
 };
 
@@ -156,6 +159,27 @@ struct REGFX_API Rect {
   constexpr auto empty() const -> bool { return x1 <= x0 || y1 <= y0; }
 };
 
+// How a Dolby Vision base layer becomes light. The sample, 0..1 over all the code values, goes through
+// the curve of its component, then nonlinear * (sample - nonlinear_offset), the PQ EOTF, and linear,
+// which gives BT.2020 LMS without crosstalk.
+struct REGFX_API DolbyVision {
+  struct Piece {
+    float polynomial[3] = {}; // x^0, x^1, x^2
+    uint8_t mmr_order = 0;    // 1..3: the regression over all three components instead of the polynomial
+    float mmr_constant = 0.0f;
+    float mmr[3][7] = {}; // Per order: x, y, z, xy, xz, yz, xyz, each to that power
+  };
+  struct Curve {
+    uint8_t num_pivots = 0; // 2..9, ascending
+    float pivots[9] = {};
+    Piece pieces[8] = {};
+  };
+  Curve curves[3];
+  float nonlinear[3][3] = {};
+  float nonlinear_offset[3] = {};
+  float linear[3][3] = {};
+};
+
 struct REGFX_API Frame {
   std::array<Plane, 4> planes = {};
   uint8_t num_planes = 0;
@@ -163,6 +187,9 @@ struct REGFX_API Frame {
   ColorRepr repr = {};
   ChromaLocation chroma_location = ChromaLocation::Unknown;
   Rect crop = {}; // Luma pixels, empty = whole frame
+  // Overrides `repr` but for the bit depth, and the primaries and transfer of `color`. Ignored, with
+  // an error, where the video_decode_dovi.frag.rgsh bundle is missing: see Renderer::canReshape
+  std::shared_ptr<const DolbyVision> dolby_vision;
 
   auto size() const -> Size; // Luma plane size
 };
@@ -182,7 +209,7 @@ struct REGFX_API Target {
   // Display luminance in nits for HDR and linear targets, 0 = 1000 (PQ/HLG) or 203 (linear).
   // SDR targets always map SDR white to 1.0.
   float peak_luma = 0.0f;
-  float min_luma = 0.0f;
+  float min_luma = 0.0f; // 0 = black for HDR targets, a thousandth of white for SDR ones (Spline)
   bool clear = true; // Clear the whole target to `background` first
   Color background = RG_BLACK;
   float linear_white_nits = 0.0f; // Linear targets: nits of 1.0 (80 for scRGB), 0 = 203
@@ -310,6 +337,22 @@ struct REGFX_API ColorMapParams {
   PeakDetectParams peak_detect = {};
 };
 
+// What peak detection remembers of one stream between its frames. A renderer that draws several
+// streams is given one for each (RenderParams::peak_history): sharing one, each stream is tone
+// mapped to the peaks of the others.
+class REGFX_API PeakHistory final {
+private:
+  friend class RendererPrivate;
+
+  Arc<Texture> state_[2];
+  int current_ = 0;
+  bool fresh_ = true;
+
+public:
+  // Drops what is remembered, call on seek or source change.
+  void reset() { fresh_ = true; }
+};
+
 struct REGFX_API RenderParams {
   FilterConfig upscaler = filters::ewaLanczosSharp();
   FilterConfig downscaler = filters::mitchell();
@@ -319,6 +362,7 @@ struct REGFX_API RenderParams {
   ColorMapParams color_map = {};
   bool dithering = true;     // Applied to 8 and 10 bit unorm targets
   bool fast_scaling = false; // Hardware bilinear instead of the scaler passes
+  PeakHistory* peak_history = nullptr; // Null: the renderer's own. Has to outlive the call only
 
   static auto defaults() -> RenderParams { return {}; }
   static auto highQuality() -> RenderParams;
@@ -339,7 +383,8 @@ struct REGFX_API FrameInfo {
 
 class RendererPrivate;
 
-// One renderer per video stream: peak detection keeps per-stream history.
+// One renderer per video stream, or one PeakHistory per stream: peak detection remembers the
+// frames before.
 class REGFX_API Renderer final {
 private:
   RendererPrivate* pimpl;
@@ -357,7 +402,10 @@ public:
   // Records passes into `cmd` outside of any open pass. Uses the context transient uniform buffer.
   auto render(CommandBuffer* cmd, const Frame& frame, const Target& target, const RenderParams& params = {}) -> bool;
 
-  // Drops peak detection history, call on seek or source change.
+  // Whether Frame::dolby_vision can be applied. Loads its program the first time.
+  auto canReshape() -> bool;
+
+  // Drops the renderer's own peak detection history, call on seek or source change.
   void resetState();
 
   auto lastFrameInfo() const -> const FrameInfo&;

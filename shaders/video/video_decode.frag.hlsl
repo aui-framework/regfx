@@ -6,6 +6,7 @@
 #define DECODE_BT2020_CL 1
 #define DECODE_ICTCP_PQ 2
 #define DECODE_ICTCP_HLG 3
+#define DECODE_DOLBY_VISION 4
 
 [[vk::binding(1, 0)]] cbuffer DecodeUBO : register(b0) {
   float4 u_plane_size[4];  // xy = texture size, zw = 1 / size
@@ -21,6 +22,12 @@
   float4 u_cl;             // x = Kr, y = Kb, z = Kg (BT.2020 constant luminance)
   float4 u_itp_to_lms[3];  // ITP -> L'M'S'
   float4 u_lms_to_rgb[3];  // linear LMS -> linear RGB (source primaries)
+#ifdef DOLBY_VISION
+  float4 u_dv_pivots[9];  // per component: 9 pivots
+  float4 u_dv_range;      // per component: the last pivot
+  float4 u_dv_pieces[24]; // per component, 8 pieces: polynomial or MMR constant, w = MMR order
+  float4 u_dv_mmr[144];   // per component, piece and order: x, y, z, 0 | xy, xz, yz, xyz
+#endif
 };
 
 [[vk::binding(2, 0), vk::combinedImageSampler]] Texture2D<float4> u_plane0 : register(t0);
@@ -79,6 +86,36 @@ float4 scatter(float4 comps, float4 s, int4 map, float scale) {
   return comps;
 }
 
+#ifdef DOLBY_VISION
+float reshape(int component, float3 signal) {
+  float x = clamp(signal[component], u_dv_pivots[component * 3].x, u_dv_range[component]);
+  // The piece x lies in: how many of the inner pivots are not above it.
+  float4 inner0 = float4(u_dv_pivots[component * 3].yzw, u_dv_pivots[component * 3 + 1].x);
+  float3 inner1 = u_dv_pivots[component * 3 + 1].yzw;
+  int piece = int(dot(step(inner0, x.xxxx), 1.0.xxxx) + dot(step(inner1, x.xxx), 1.0.xxx) + 0.5);
+  float4 p = u_dv_pieces[component * 8 + piece];
+  int order = int(p.w + 0.5);
+  float y = p.x;
+  if (order == 0) {
+    y = (p.z * x + p.y) * x + p.x;
+  } else {
+    float3 s = signal;
+    float4 cross_terms = float4(s.x * s.y, s.x * s.z, s.y * s.z, s.x * s.y * s.z);
+    float3 power = s;
+    float4 cross_power = cross_terms;
+    [unroll] for (int i = 0; i < 3; i++) {
+      if (i < order) {
+        int row = ((component * 8 + piece) * 3 + i) * 2;
+        y += dot(u_dv_mmr[row].xyz, power) + dot(u_dv_mmr[row + 1], cross_power);
+      }
+      power *= s;
+      cross_power *= cross_terms;
+    }
+  }
+  return saturate(y);
+}
+#endif
+
 float4 main(PSInput input) : SV_Target0 {
   float2 p = input.coord;
   int num = u_mode.w;
@@ -130,6 +167,16 @@ float4 main(PSInput input) : SV_Target0 {
     lin = scene * pow(ys, tp.p.y - 1.0) * tp.p.x;
     have_lin = true;
   }
+#ifdef DOLBY_VISION
+  else if (mode == DECODE_DOLBY_VISION) {
+    float3 s = saturate(comps.xyz * u_alpha.x);
+    s = float3(reshape(0, s), reshape(1, s), reshape(2, s));
+    float3 lms = affine3(u_itp_to_lms[0], u_itp_to_lms[1], u_itp_to_lms[2], s);
+    lms = pqToLinear(saturate(lms)) * (PQ_MAX / SDR_WHITE);
+    lin = mul3(u_lms_to_rgb[0], u_lms_to_rgb[1], u_lms_to_rgb[2], lms);
+    have_lin = true;
+  }
+#endif
 
   float3 outc;
   if (space == SPACE_NONLINEAR) {

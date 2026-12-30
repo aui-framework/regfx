@@ -184,6 +184,14 @@ public:
   /// in. A wrapped texture is cheap: wrapping one per frame is fine.
   auto wrapExternalImage(VkImage image, VkFormat format, Size size, VkImageUsageFlags usage) -> Arc<Texture>;
 
+  /// An image another API wrote and keeps writing - a DMA-BUF the application imported - wrapped
+  /// to be sampled and nothing else. regfx never destroys it; it has to outlive every frame that
+  /// draws it. It is moved into the sampled layout once, here, on a command buffer of its own:
+  /// its contents are the producer's, written outside the queue, so that is the layout it is
+  /// tracked in from then on. Wrap it once and keep the texture, not once per picture.
+  /// `opaque`: the alpha channel holds nothing (an XRGB format) and is read as one.
+  auto wrapSampledImage(VkImage image, VkFormat format, Size size, bool opaque) -> Arc<Texture>;
+
   /// Records the hand-over of `texture` (from wrapExternalImage) from the application to
   /// regfx, before anything regfx records into the same command buffer draws into it.
   /// `layout` is the layout the image is in when the command buffer runs; everything submitted

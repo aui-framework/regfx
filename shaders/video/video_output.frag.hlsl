@@ -13,6 +13,7 @@
 #define FLAG_PREMULTIPLY_OUT 2
 #define FLAG_TONE_MAP 4
 #define FLAG_SRC_GAMUT_WIDER 8
+#define FLAG_BLACK_POINT 16
 
 [[vk::binding(1, 0)]] cbuffer OutputUBO : register(b0) {
   float4 u_src_size;      // xy = size, zw = 1 / size
@@ -256,7 +257,14 @@ float4 main(PSInput input) : SV_Target0 {
         signal = lerp(min(intensity, signal), signal, saturate(u_peak.w));
         nits = max(pqToNits(signal), 1e-4);
       }
-      gain = pqToNits(toneMap(u_mapping.x, signal, tparams)) / nits;
+      float shown = pqToNits(toneMap(u_mapping.x, signal, tparams));
+      if ((flags & FLAG_BLACK_POINT) != 0) {
+        // The curve ends at the display's black, which the display adds by itself: it is sent as 0.
+        float black = pqToNits(tparams.dst_min);
+        float white = pqToNits(tparams.dst_max);
+        shown = max(shown - black, 0.0) * white / (white - black);
+      }
+      gain = shown / nits;
     }
     if (u_tone2.z != 1.0) {
       float3 itp = lmsToItp(mul3(u_src_to_lms[0], u_src_to_lms[1], u_src_to_lms[2], lin * gain));

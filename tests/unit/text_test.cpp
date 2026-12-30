@@ -141,10 +141,11 @@ int main(int argc, char** argv) {
   auto fc = FontCollection::Create(&manager);
 
   auto t0 = std::chrono::steady_clock::now();
-  size_t indexed = fc->addSystemFonts();
+  fc->addSystemFonts();
+  const size_t system_families = fc->getFamilyNames().size(); // what makes it index them
   auto t1 = std::chrono::steady_clock::now();
-  std::printf("indexed %zu faces in %.1f ms, %zu families\n", indexed,
-              std::chrono::duration<double, std::milli>(t1 - t0).count(), fc->getFamilyNames().size());
+  std::printf("indexed %zu system families in %.1f ms\n", system_families,
+              std::chrono::duration<double, std::milli>(t1 - t0).count());
 
 #if defined(_WIN32)
   const std::string latin = "Arial";
@@ -729,6 +730,32 @@ int main(int argc, char** argv) {
       CHECK(eager->addFontFile(utf8(file), "Alias Of File") == face_count);
       CHECK(eager->hasFamily("alias of file"));
       CHECK(eager->addFontFile(utf8(dir / "missing.ttf")) == 0);
+
+      // The system fonts wait until the application's own do not do: its family of a name the
+      // system has too stays its own, before they are indexed and after, whichever came first.
+      const std::vector<std::string> own = {latin};
+      const Arc<Typeface> own_face = manager.loadTypeface(bytes);
+      for (const bool system_first : {true, false}) {
+        auto mixed = FontCollection::Create(&manager);
+        if (system_first) {
+          mixed->addSystemFonts();
+          CHECK(mixed->getFamilyNames().size() == system_families);
+        }
+        mixed->addTypeface(own_face, "Only Here");
+        if (!system_first) mixed->addSystemFonts();
+        const FontStyle bold {.weight = 700};
+        CHECK(mixed->matchTypeface(own, {}) == own_face);
+        CHECK(mixed->matchTypeface(own, bold) == own_face);
+        CHECK(mixed->matchCharacter(U'a', own, {}) == own_face);
+        CHECK(mixed->getFamilyNames().size() >= system_families);
+        mixed->clearCaches();
+        CHECK(mixed->matchTypeface(own, bold) == own_face);
+        // What it does not cover still comes from the system.
+        const Arc<Typeface> theirs = fc->matchCharacter(U'\u4e2d', own, {});
+        const Arc<Typeface> here = mixed->matchCharacter(U'\u4e2d', own, {});
+        CHECK((theirs == nullptr) == (here == nullptr));
+        if (theirs && here) CHECK(theirs->getFamilyName() == here->getFamilyName());
+      }
 
       auto memory = FontCollection::Create(&manager);
       CHECK(memory->addFontData(bytes, "Alias Of Data") == face_count);

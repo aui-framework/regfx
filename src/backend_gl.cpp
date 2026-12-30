@@ -240,6 +240,7 @@ PROC(GenerateMipmap);            \
 PROC(GetActiveUniformBlockiv);   \
 PROC(GetActiveUniformBlockName); \
 PROC(GetError);                  \
+PROC(GetFramebufferAttachmentParameteriv); \
 PROC(GetIntegerv);               \
 PROC(GetProgramInfoLog);         \
 PROC(GetProgramiv);              \
@@ -481,7 +482,7 @@ struct GLState {
   bool unpack_known = false; // rows of an upload are tightly packed
   GLuint program = UNKNOWN;
   GLuint vao = UNKNOWN;
-  GLuint array_buffer = UNKNOWN;
+  GLuint array_buffer = UNKNOWN; // (the context's, not the VAO's)
   GLuint active_unit = UNKNOWN;
   std::array<GLuint, UNITS> unit_texture;
   std::array<GLuint, UNITS> unit_sampler;
@@ -518,6 +519,12 @@ struct GLState {
     if (framebuffer == fbo) return;
     framebuffer = fbo;
     gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+  }
+
+  void bindArrayBuffer(const GLProcTable& gl, GLuint buffer) {
+    if (array_buffer == buffer) return;
+    array_buffer = buffer;
+    gl.BindBuffer(GL_ARRAY_BUFFER, buffer);
   }
 
   void setScissorEnabled(const GLProcTable& gl, bool enabled) {
@@ -578,7 +585,7 @@ struct GLState {
     }
   }
 
-  /// Binds `texture` to whichever unit is active, for an upload.
+  /// Binds `texture` to whichever unit is active, for an upload or for its mipmaps.
   void bindTextureForUpload(const GLProcTable& gl, GLuint texture) {
     if (active_unit >= UNITS) { // unknown, or a unit past the cache that a draw left active
       active_unit = 0;
@@ -748,13 +755,10 @@ public:
 
     const auto& gl = shared->gl;
     if (bind_only_to_upload && allocated && dirty_range.length == 0) return;
-    if (!(type == BufferBindingType::ArrayBuffer && shared->state.array_buffer == gl_buffer)) {
-      // (an ArrayBuffer that is bound already stays so: the upload below goes through the
-      // generic binding, which is this buffer then)
+    if (type == BufferBindingType::ArrayBuffer) {
+      shared->state.bindArrayBuffer(gl, gl_buffer);
+    } else {
       gl.BindBuffer(target_type, gl_buffer);
-      if (type == BufferBindingType::ArrayBuffer) {
-        shared->state.array_buffer = gl_buffer;
-      }
     }
 
     if (!allocated) {
@@ -834,16 +838,6 @@ public:
   }
   void unbindProgram(const GLProcTable& gl) const {
     gl.UseProgram(0);
-  }
-
-  /// The array buffer binding matters here only because the pointer calls capture it, and
-  /// nothing outside a submit binds (see GLState::forget): the call goes out only when the
-  /// binding differs. Consecutive draws take their instance data from one buffer, so most of
-  /// them need no bind at all.
-  void bindArrayBuffer(const GLProcTable& gl, GLState& state, GLuint buffer) const {
-    if (state.array_buffer == buffer) return;
-    state.array_buffer = buffer;
-    gl.BindBuffer(GL_ARRAY_BUFFER, buffer);
   }
 
   static auto attributeType(VertexFormat format, GLint& size, GLenum& type) -> bool {
@@ -926,8 +920,10 @@ public:
       GLint size;
       GLenum type;
       if (!attributeType(attr.format, size, type)) continue;
-      const uint32_t mask = uint32_t(1) << attr.location;
-      if (attr.location < 32 && (vao_enabled_mask & mask) == 0) {
+      // Locations the cache has no room for go to GL every time.
+      const bool cached = attr.location < vao_divisor.size();
+      const uint32_t mask = cached ? uint32_t(1) << attr.location : 0;
+      if (!cached || (vao_enabled_mask & mask) == 0) {
         gl.EnableVertexAttribArray(attr.location);
         vao_enabled_mask |= mask;
       }
@@ -937,11 +933,9 @@ public:
         gl.VertexAttribPointer(attr.location, size, type, attr.normalized, stride, reinterpret_cast<void*>(attr.offset + buffer_offset));
       }
       const int8_t divisor = binding == VertexBinding::Instance ? 1 : 0;
-      if (attr.location < 16 && vao_divisor[attr.location] != divisor) {
+      if (!cached || vao_divisor[attr.location] != divisor) {
         gl.VertexAttribDivisor(attr.location, divisor);
-        vao_divisor[attr.location] = divisor;
-      } else if (attr.location >= 16) {
-        gl.VertexAttribDivisor(attr.location, divisor);
+        if (cached) vao_divisor[attr.location] = divisor;
       }
     }
   }
@@ -980,7 +974,7 @@ public:
         if (bindings) {
           gl.BindVertexBuffer(0, gl_geometry_buf->gl_buffer, static_cast<GLintptr>(vertex_buffer.range.offset), static_cast<GLsizei>(geometry_stride));
         } else {
-          bindArrayBuffer(gl, state, gl_geometry_buf->gl_buffer);
+          state.bindArrayBuffer(gl, gl_geometry_buf->gl_buffer);
           bindVertexAttributes(gl, attributes, VertexBinding::Geometry, geometry_stride, vertex_buffer.range.offset);
         }
       }
@@ -994,7 +988,7 @@ public:
         if (bindings) {
           gl.BindVertexBuffer(1, gl_instance_buf->gl_buffer, static_cast<GLintptr>(instance_buffer.range.offset), static_cast<GLsizei>(instance_stride));
         } else {
-          bindArrayBuffer(gl, state, gl_instance_buf->gl_buffer);
+          state.bindArrayBuffer(gl, gl_instance_buf->gl_buffer);
           bindVertexAttributes(gl, attributes, VertexBinding::Instance, instance_stride, instance_buffer.range.offset);
         }
       }
@@ -1599,10 +1593,8 @@ struct GLBlitGenerateMipmapCommand : GLCommand {
   ~GLBlitGenerateMipmapCommand() override = default;
 
   void execute(const GLProcTable& gl, GLState& state) const override {
-    state.forget(); // what follows goes around it
-    gl.BindTexture(GL_TEXTURE_2D, texture->gl_texture);
+    state.bindTextureForUpload(gl, texture->gl_texture);
     gl.GenerateMipmap(GL_TEXTURE_2D);
-    gl.BindTexture(GL_TEXTURE_2D, 0);
   }
 };
 
@@ -1681,7 +1673,7 @@ struct GLBlitCopyTextureCommand : GLCommand {
   ~GLBlitCopyTextureCommand() override = default;
 
   void execute(const GLProcTable& gl, GLState& state) const override {
-    state.forget(); // what follows goes around it
+    state.framebuffer = GLState::UNKNOWN; // what follows binds the read and the draw one apart
     const auto& src_desc = src->getDesc();
     const auto& dst_desc = dst->getDesc();
 
@@ -1706,9 +1698,7 @@ struct GLBlitCopyTextureCommand : GLCommand {
                              GL_TEXTURE_2D, dst->gl_texture, 0);
     }
 
-    gl.Disable(GL_SCISSOR_TEST);
-    gl.Disable(GL_DEPTH_TEST);
-    gl.Disable(GL_STENCIL_TEST);
+    state.setScissorEnabled(gl, false); // the only test a blit obeys
 
     gl.BlitFramebuffer(
           0, 0, src_desc.size.width, src_desc.size.height,
@@ -1745,7 +1735,7 @@ struct GLBlitCopyTextureToLevelCommand : GLCommand {
   ~GLBlitCopyTextureToLevelCommand() override = default;
 
   void execute(const GLProcTable& gl, GLState& state) const override {
-    state.forget(); // what follows goes around it
+    state.framebuffer = GLState::UNKNOWN; // what follows binds the read and the draw one apart
     RG_CHECK(src && src->gl_texture && "Source texture is invalid");
     RG_CHECK(dst && dst->gl_texture && "Destination texture is invalid");
 
@@ -1756,9 +1746,7 @@ struct GLBlitCopyTextureToLevelCommand : GLCommand {
     gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
     gl.FramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst->gl_texture, static_cast<GLint>(level));
 
-    gl.Disable(GL_SCISSOR_TEST);
-    gl.Disable(GL_DEPTH_TEST);
-    gl.Disable(GL_STENCIL_TEST);
+    state.setScissorEnabled(gl, false); // the only test a blit obeys
 
     const GLint x0 = static_cast<GLint>(src_x);
     const GLint y0 = static_cast<GLint>(src_y);
@@ -1974,30 +1962,60 @@ auto GLDevice::wrapTexture(GLuint gl_texture, Ownership ownership) -> Arc<Textur
   return texture;
 }
 
+/// The pixel format of what the bound draw framebuffer draws color into. Unknown when it is none
+/// a canvas treats differently, or when GL does not say. `window`: it is framebuffer 0.
+static auto drawFramebufferFormat(const GLProcTable& gl, bool window) -> PixelFormat {
+  if (!gl.GetFramebufferAttachmentParameteriv) return PixelFormat::Unknown;
+  const auto get = [&](GLenum attachment, GLenum name) {
+    GLint value = 0;
+    gl.GetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, attachment, name, &value);
+    return value;
+  };
+  // The default framebuffer names its buffers, a framebuffer object its attachment points.
+  GLenum attachment = GL_COLOR_ATTACHMENT0;
+  if (window) attachment = gl.isES() ? GL_BACK : GL_BACK_LEFT;
+  GLint object = get(attachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+  if (object == GL_NONE && window && !gl.isES()) { // single buffered
+    attachment = GL_FRONT_LEFT;
+    object = get(attachment, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+  }
+  if (object == GL_NONE) return PixelFormat::Unknown; // (asking for more is an error)
+
+  // OpenGL calls many a window sRGB, but encodes what is written only where the application
+  // turned that on; OpenGL ES always does. Such a target is not a plain unorm one.
+  if (get(attachment, GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING) == GL_SRGB && (gl.isES() || gl.IsEnabled(GL_FRAMEBUFFER_SRGB))) {
+    return PixelFormat::Unknown;
+  }
+  const GLint type = get(attachment, GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE);
+  const GLint bits = get(attachment, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE);
+  if (type == GL_UNSIGNED_NORMALIZED && bits == 8) return PixelFormat::R8G8B8A8Unorm;
+  if (type == GL_UNSIGNED_NORMALIZED && bits == 10) return PixelFormat::R10G10B10A2Unorm;
+  if (type == GL_FLOAT && bits == 16) return PixelFormat::R16G16B16A16Float;
+  if (type == GL_FLOAT && bits == 32) return PixelFormat::R32G32B32A32Float;
+  return PixelFormat::Unknown;
+}
+
 auto GLDevice::wrapFramebuffer(GLuint gl_framebuffer, Ownership ownership, Size size) -> Arc<Texture> {
-  if (gl_framebuffer != 0) {
-    const auto& gl = pimpl->shared->gl;
-    if (!gl.IsFramebuffer(gl_framebuffer)) {
-      return nullptr;
-    }
-    GLint prev_fbo = 0;
-    gl.GetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
-    gl.BindFramebuffer(GL_FRAMEBUFFER, gl_framebuffer);
-    GLenum status = gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
-      gl.BindFramebuffer(GL_FRAMEBUFFER, prev_fbo);
-      return nullptr;
-    }
-    gl.BindFramebuffer(GL_FRAMEBUFFER, prev_fbo);
+  const auto& gl = pimpl->shared->gl;
+  if (gl_framebuffer != 0 && !gl.IsFramebuffer(gl_framebuffer)) {
+    return nullptr;
+  }
+  GLint prev_fbo = 0;
+  gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_fbo);
+  gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, gl_framebuffer);
+  // (A context without a window has no framebuffer 0, which is not refused here.)
+  const bool complete = gl.CheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  const PixelFormat format = complete ? drawFramebufferFormat(gl, gl_framebuffer == 0) : PixelFormat::Unknown;
+  gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prev_fbo));
+  if (gl_framebuffer != 0 && !complete) {
+    return nullptr;
   }
   auto texture = NewResource<GLTexture>();
   texture->shared = pimpl->shared;
   texture->gl_framebuffer = gl_framebuffer;
   texture->desc.size = size;
-  // GLES cannot ask a framebuffer what its attachment is made of. The framebuffers this gets
-  // are the window's: 8-bit unorm everywhere the backend runs. Without a format the canvas
-  // makes its layers over the surface F16, and a present goes through a full-size F16 pair.
-  texture->desc.pixel_format = PixelFormat::R8G8B8A8Unorm;
+  // The canvas makes its layers by it: F16 ones over a surface whose format it does not know.
+  texture->desc.pixel_format = format;
   texture->desc.usage = RG_TEXTURE_USAGE_RENDER_TARGET;
   texture->ownership = ownership;
   return texture;

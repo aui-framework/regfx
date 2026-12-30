@@ -33,11 +33,13 @@ constexpr int32_t DECODE_STANDARD = 0;
 constexpr int32_t DECODE_BT2020_CL = 1;
 constexpr int32_t DECODE_ICTCP_PQ = 2;
 constexpr int32_t DECODE_ICTCP_HLG = 3;
+constexpr int32_t DECODE_DOLBY_VISION = 4;
 
 constexpr int32_t OUT_FLAG_PEAK_DETECT = 1;
 constexpr int32_t OUT_FLAG_PREMULTIPLY_OUT = 2;
 constexpr int32_t OUT_FLAG_TONE_MAP = 4;
 constexpr int32_t OUT_FLAG_SRC_GAMUT_WIDER = 8;
+constexpr int32_t OUT_FLAG_BLACK_POINT = 16;
 
 struct QuadVertexUBO {
   f4 pos_xform;
@@ -58,6 +60,15 @@ struct DecodeUBO {
   f4 cl;
   f4 itp_to_lms[3];
   f4 lms_to_rgb[3];
+};
+
+// Of the DOLBY_VISION variant of video_decode.
+struct DolbyVisionUBO {
+  DecodeUBO decode;
+  f4 pivots[3 * 3];     // Per component: the 9 pivots, the unused ones above any sample
+  f4 range;             // Per component: the last pivot
+  f4 pieces[3 * 8];     // Polynomial, or the constant in x; w = MMR order
+  f4 mmr[3 * 8 * 3 * 2]; // Per order: x, y, z, 0 | xy, xz, yz, xyz
 };
 
 struct OrthoUBO {
@@ -106,6 +117,7 @@ struct OutputUBO {
 // Sizes reflected by rgshader --dump.
 static_assert(sizeof(QuadVertexUBO) == 32);
 static_assert(sizeof(DecodeUBO) == 448);
+static_assert(sizeof(DolbyVisionUBO) == 3296);
 static_assert(sizeof(OrthoUBO) == 64);
 static_assert(sizeof(PolarUBO) == 64);
 static_assert(sizeof(PeakUBO) == 144);

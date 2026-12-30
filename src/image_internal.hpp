@@ -51,6 +51,9 @@ public:
     /// Set once the texture holds the pixels. From then on `texture` never changes, and
     /// prepare() - called for every draw of the picture - hands it out without the lock.
     std::atomic<bool> ready {false};
+    /// The texture went with its device and the pixels were not on the CPU any more
+    /// (Image::releaseTexture): nothing is made or drawn for the image again.
+    bool lost = false;
   };
   std::shared_ptr<Shared> shared;
 

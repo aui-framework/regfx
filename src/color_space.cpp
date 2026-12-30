@@ -388,6 +388,30 @@ auto ColorSpace::MakeFromICC(std::span<const uint8_t> profile) -> std::optional<
 // ColorSpaceXform
 // ---------------------------------------------------------------------------------------------
 
+auto NeedsHeadroomToneMap(float content_headroom, float target_headroom) -> bool {
+  if (!(target_headroom > 0.0f)) return false;
+  // Content with no known peak may go anywhere: it is fitted whatever it turns out to be.
+  return !(content_headroom > 0.0f) || content_headroom > target_headroom;
+}
+
+// The same arithmetic as toneMapHeadroom in shaders/color.hlsl, in the same order.
+void ToneMapHeadroom(float rgb[3], float content_headroom, float target_headroom) {
+  if (!NeedsHeadroomToneMap(content_headroom, target_headroom)) return;
+  const float m = std::max(std::max(rgb[0], rgb[1]), rgb[2]);
+  const float knee = 0.8f * target_headroom;
+  if (!(m > knee)) return;
+  // x / (1 + x * (1/out - 1/in)): slope 1 at the knee, `out` at x = `in`, and towards `out` when
+  // `in` is unbounded. Monotonic as long as in >= out, which NeedsHeadroomToneMap ensures.
+  const float range_out = target_headroom - knee;
+  const float inv_in = content_headroom > 0.0f ? 1.0f / (content_headroom - knee) : 0.0f;
+  const float x = m - knee;
+  const float mapped = knee + x / (1.0f + x * (1.0f / range_out - inv_in));
+  const float k = mapped / m;
+  rgb[0] *= k;
+  rgb[1] *= k;
+  rgb[2] *= k;
+}
+
 ColorSpaceXform::ColorSpaceXform(const ColorSpace& src_in, const ColorSpace& dst_in, float linear_scale)
     : src(src_in), dst(dst_in), scale(linear_scale) {
   gamut = dst.to_xyz_d50.inverted() * src.to_xyz_d50;
@@ -398,11 +422,20 @@ ColorSpaceXform::ColorSpaceXform(const ColorSpace& src_in, const ColorSpace& dst
   identity = gamut_identity && src.transfer == dst.transfer && scale == 1.0f;
 }
 
+void ColorSpaceXform::limitHeadroom(float content, float target) {
+  content_headroom = content;
+  target_headroom = target;
+  if (NeedsHeadroomToneMap(content, target)) identity = false;
+}
+
 auto ColorSpaceXform::apply(const Color& c) const -> Color {
   if (identity) return c;
   float rgb[3] = {src.transfer.toLinear(c.r), src.transfer.toLinear(c.g), src.transfer.toLinear(c.b)};
   if (!gamut_identity) {
     gamut.apply(rgb, rgb);
+  }
+  if (NeedsHeadroomToneMap(content_headroom, target_headroom)) {
+    ToneMapHeadroom(rgb, content_headroom, target_headroom);
   }
   return {dst.transfer.fromLinear(rgb[0] * scale), dst.transfer.fromLinear(rgb[1] * scale),
           dst.transfer.fromLinear(rgb[2] * scale), c.a};

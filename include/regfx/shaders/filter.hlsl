@@ -98,6 +98,17 @@ float4 regfxSampleInput(Texture2D<float4> t, SamplerState s, int i, float2 devic
     return inside * t.SampleLevel(s, uv, 0.0);
 }
 
+/// Texel `texel` of input `N` as it is stored: no filtering, no edge, no device mapping. For the
+/// data images of RuntimeFilter::textures (and any input, in its own texels).
+float4 loadInput1(int2 texel) { return s_input1.Load(int3(texel, 0)); }
+float4 loadInput2(int2 texel) { return s_input2.Load(int3(texel, 0)); }
+float4 loadInput3(int2 texel) { return s_input3.Load(int3(texel, 0)); }
+
+/// Size in texels of input `i`.
+int2 inputSize(int i) {
+    return int2(round(1.0 / max(u_inputTexel[i].xy, 1e-8)));
+}
+
 /// Input `N` at a device position, filtered bilinearly.
 float4 sampleInput0(float2 device) { return regfxSampleInput(s_input0, s_input0_sampler, 0, device); }
 float4 sampleInput1(float2 device) { return regfxSampleInput(s_input1, s_input1_sampler, 1, device); }

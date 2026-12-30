@@ -866,6 +866,42 @@ auto VKDevice::wrapExternalImage(VkImage image, VkFormat format, Size size, VkIm
   return wrapped;
 }
 
+auto VKDevice::wrapSampledImage(VkImage image, VkFormat format, Size size, bool opaque) -> Arc<Texture> {
+  if (pimpl->handle->lost) return nullptr;
+  if (image == VK_NULL_HANDLE || size.width == 0 || size.height == 0) return nullptr;
+  VKHandle& handle = *pimpl->handle;
+  const PixelFormat pixel_format = fromVkFormat(format);
+  if (pixel_format == PixelFormat::Unknown) return nullptr;
+
+  VkImageViewCreateInfo view_info = toVkImageViewCreateInfo(image, format, getVKImageAspectMask(pixel_format), 1);
+  if (opaque) view_info.components.a = VK_COMPONENT_SWIZZLE_ONE;
+  auto texture = NewResource<VKTexture>();
+  if (!texture) return nullptr;
+  texture->handle = pimpl->handle;
+  if (!handle.check(handle.vk.vkCreateImageView(handle.device, &view_info, handle.vk_allocator, &texture->view), "vkCreateImageView")) {
+    return nullptr;
+  }
+  texture->desc.size = size;
+  texture->desc.pixel_format = pixel_format;
+  texture->desc.mip_levels = 1;
+  texture->desc.usage = RG_TEXTURE_USAGE_SHADER_READ;
+  texture->image = image;
+  texture->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+  texture->is_external_image = true;
+
+  Arc<CommandBuffer> command_buffer = createCommandBuffer();
+  auto* cmd = DynamicCast<VKCommandBuffer>(command_buffer.get());
+  if (!cmd) return nullptr;
+  // A command buffer is made in the initial state: recorded into without a begin and submitted
+  // without an end, it took RADV down inside vkQueueSubmit on the first image wrapped.
+  cmd->begin();
+  if (!cmd->begun) return nullptr;
+  texture->transition(cmd->cmd_buffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+  cmd->end();
+  pimpl->graphics_queue.submit(command_buffer.get(), nullptr);
+  return texture;
+}
+
 auto VKDevice::acquireExternalImage(CommandBuffer* command_buffer, Texture* texture_ptr, VkImageLayout layout) -> bool {
   auto* cmd = DynamicCast<VKCommandBuffer>(command_buffer);
   auto* texture = DynamicCast<VKTexture>(texture_ptr);

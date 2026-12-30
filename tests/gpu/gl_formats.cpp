@@ -1,7 +1,7 @@
 // The pixel formats of the OpenGL backend on a real context, OpenGL ES 3.0 and OpenGL 3.3 core
 // (EGL, no window): every format either makes a texture that takes an upload without a GL
 // error, or is turned down. B, G, R, A formats, which OpenGL ES has no upload format for, are
-// read back and compared.
+// read back and compared. And the format wrapFramebuffer finds a framebuffer to have.
 //
 // Exits 0 with a SKIP line where EGL gives no context.
 
@@ -32,6 +32,9 @@ struct GL {
   void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*) = nullptr;
   void (*DeleteFramebuffers)(GLsizei, const GLuint*) = nullptr;
   const GLubyte* (*GetString)(GLenum) = nullptr;
+  void (*GetIntegerv)(GLenum, GLint*) = nullptr;
+  void (*Enable)(GLenum) = nullptr;
+  void (*Disable)(GLenum) = nullptr;
 
   auto load() -> bool {
 #define LOAD(name) name = reinterpret_cast<decltype(name)>(eglGetProcAddress("gl" #name));
@@ -43,9 +46,12 @@ struct GL {
     LOAD(ReadPixels)
     LOAD(DeleteFramebuffers)
     LOAD(GetString)
+    LOAD(GetIntegerv)
+    LOAD(Enable)
+    LOAD(Disable)
 #undef LOAD
     return GetError && GenFramebuffers && BindFramebuffer && FramebufferTexture2D && CheckFramebufferStatus && ReadPixels &&
-           DeleteFramebuffers && GetString;
+           DeleteFramebuffers && GetString && GetIntegerv && Enable && Disable;
   }
 };
 
@@ -197,6 +203,68 @@ void checkFormats(const GL& gl, GLDevice& device, const char* api) {
   CHECK(gl.GetError() == GL_NO_ERROR);
 }
 
+/// wrapFramebuffer asks GL what the framebuffer is made of, and leaves the bindings and the error
+/// state as they were.
+void checkWrappedFormats(const GL& gl, GLDevice& device, const char* api) {
+  while (gl.GetError() != GL_NO_ERROR) {
+  }
+  const Arc<Texture> window = device.wrapFramebuffer(0, Ownership::Borrowed, {16, 16});
+  CHECK(window != nullptr);
+  if (window) CHECK_MSG(window->getDesc().pixel_format == PixelFormat::R8G8B8A8Unorm, "%s: the window is not R8G8B8A8Unorm", api);
+  CHECK_MSG(gl.GetError() == GL_NO_ERROR, "%s: wrapping the window left a GL error", api);
+
+  // `made`: the texture behind the framebuffer. An sRGB one is encoded into by OpenGL ES, and by
+  // OpenGL when GL_FRAMEBUFFER_SRGB is on: it is not taken for a plain unorm one then.
+  const struct {
+    PixelFormat made, found;
+    const char* name;
+    bool framebuffer_srgb = false;
+  } cases[] = {
+      {PixelFormat::R8G8B8A8Unorm, PixelFormat::R8G8B8A8Unorm, "R8G8B8A8Unorm"},
+      {PixelFormat::R10G10B10A2Unorm, PixelFormat::R10G10B10A2Unorm, "R10G10B10A2Unorm"},
+      {PixelFormat::R16G16B16A16Float, PixelFormat::R16G16B16A16Float, "R16G16B16A16Float"},
+      {PixelFormat::R32G32B32A32Float, PixelFormat::R32G32B32A32Float, "R32G32B32A32Float"},
+      {PixelFormat::R16G16B16A16Uint, PixelFormat::Unknown, "R16G16B16A16Uint"},
+      {PixelFormat::R8G8B8A8UnormSrgb, device.isES() ? PixelFormat::Unknown : PixelFormat::R8G8B8A8Unorm, "R8G8B8A8UnormSrgb"},
+      {PixelFormat::R8G8B8A8UnormSrgb, PixelFormat::Unknown, "R8G8B8A8UnormSrgb, encoding", true},
+  };
+  for (const auto& c : cases) {
+    if (c.framebuffer_srgb && device.isES()) continue; // (nothing to turn on)
+    TextureDesc desc;
+    desc.size = {N, N};
+    desc.pixel_format = c.made;
+    desc.usage = RG_TEXTURE_USAGE_SHADER_READ | RG_TEXTURE_USAGE_RENDER_TARGET;
+    const Arc<Texture> texture = device.createTexture(desc);
+    if (!texture) {
+      std::printf("%-6s %s: no render target, not wrapped\n", api, c.name);
+      continue;
+    }
+    GLuint fbos[2] = {0, 0}; // what is wrapped, and what is bound meanwhile
+    gl.GenFramebuffers(2, fbos);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, device.getNativeHandle(texture.get()), 0);
+    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, fbos[1]);
+    if (c.framebuffer_srgb) gl.Enable(GL_FRAMEBUFFER_SRGB);
+    const Arc<Texture> wrapped = device.wrapFramebuffer(fbos[0], Ownership::Borrowed, {N, N});
+    if (c.framebuffer_srgb) gl.Disable(GL_FRAMEBUFFER_SRGB);
+    CHECK_MSG(wrapped != nullptr, "%s %s: not wrapped", api, c.name);
+    if (wrapped) {
+      CHECK_MSG(wrapped->getDesc().pixel_format == c.found, "%s %s: wrapped as format %d, expected %d", api, c.name,
+                static_cast<int>(wrapped->getDesc().pixel_format), static_cast<int>(c.found));
+    }
+    GLint draw = -1, read = -1;
+    gl.GetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    gl.GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+    CHECK_MSG(draw == 0 && read == static_cast<GLint>(fbos[1]), "%s %s: wrapFramebuffer changed the bindings", api, c.name);
+    // One with nothing attached is refused.
+    CHECK(device.wrapFramebuffer(fbos[1], Ownership::Borrowed, {N, N}) == nullptr);
+    CHECK_MSG(gl.GetError() == GL_NO_ERROR, "%s %s: wrapFramebuffer left a GL error", api, c.name);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.DeleteFramebuffers(2, fbos);
+  }
+}
+
 /// A context of `api` (EGL_OPENGL_ES_API: 3.0, EGL_OPENGL_API: 3.3 core) on a pbuffer.
 auto run(EGLDisplay display, EGLenum api, const char* name) -> bool {
   if (!eglBindAPI(api)) return false;
@@ -223,6 +291,7 @@ auto run(EGLDisplay display, EGLenum api, const char* name) -> bool {
       if (device) {
         CHECK(device->isES() == es);
         checkFormats(gl, *device, name);
+        checkWrappedFormats(gl, *device, name);
         ran = true;
       }
     }

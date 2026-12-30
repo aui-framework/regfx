@@ -155,12 +155,19 @@ FontCollectionPrivate::~FontCollectionPrivate() {
 
 auto FontCollectionPrivate::addFace(Face face, std::string_view alias) -> size_t {
   const size_t index = faces.size();
+  const bool system = face.system;
   faces.push_back(std::move(face));
   const auto add_to_family = [&](std::string_view name) {
     if (name.empty()) return;
     Family& family = families[FamilyKey(name)];
     if (family.name.empty()) {
       family.name = name;
+      family.system = system;
+    } else if (family.system != system) {
+      // A family of the application's own hides the system's of that name, as @font-face does:
+      // what it matches must not depend on whether the system fonts have been indexed yet.
+      if (system) return;
+      family = {.name = std::string(name), .faces = {}, .system = false};
     }
     if (std::ranges::find(family.faces, index) == family.faces.end()) {
       family.faces.push_back(index);
@@ -191,7 +198,7 @@ auto FontCollectionPrivate::registerTypeface(const Arc<Typeface>& typeface, std:
   return addFace(std::move(face), alias);
 }
 
-auto FontCollectionPrivate::indexFile(std::string_view path) -> size_t {
+auto FontCollectionPrivate::indexFile(std::string_view path, bool system) -> size_t {
   if (!scan_library && FT_Init_FreeType(&scan_library) != 0) {
     scan_library = nullptr;
     return 0;
@@ -218,6 +225,7 @@ auto FontCollectionPrivate::indexFile(std::string_view path) -> size_t {
     if (info.family_name.empty()) continue;
     Face face;
     face.path = path;
+    face.system = system;
     face.index = i;
     face.family = info.family_name;
     face.aliases = info.family_aliases;
@@ -303,8 +311,13 @@ auto FontCollectionPrivate::faceCovers(size_t face_index, char32_t cp) -> bool {
   return cp <= it->second;
 }
 
-auto FontCollectionPrivate::findFamily(std::string_view name) const -> const Family* {
-  const auto it = families.find(FamilyKey(name));
+auto FontCollectionPrivate::findFamily(std::string_view name) -> const Family* {
+  const std::string key = FamilyKey(name);
+  auto it = families.find(key);
+  if (it == families.end() && system_fonts_pending) {
+    indexSystemFonts();
+    it = families.find(key);
+  }
   return it == families.end() ? nullptr : &it->second;
 }
 
@@ -577,6 +590,7 @@ auto FontCollectionPrivate::match(std::span<const std::string> requested, FontSt
   }
   if (!found) {
     // Anything at all: prefer a non-color face with Latin coverage.
+    indexSystemFonts();
     for (size_t i = 0; i < faces.size() && !found; ++i) {
       if (faces[i].color || faces[i].load_failed) continue;
       if (!faceCovers(i, 'a')) continue;
@@ -654,7 +668,8 @@ auto FontCollectionPrivate::matchChar(char32_t cp, std::span<const std::string> 
   }
 
   if (!result) {
-    // Last resort: every indexed face.
+    // Last resort: every face there is.
+    indexSystemFonts();
     for (size_t i = 0; i < faces.size() && !result; ++i) {
       const Face& f = faces[i];
       if (f.load_failed) continue;
@@ -731,7 +746,7 @@ auto IsFontFile(const fs::path& path) -> bool {
 
 /// Indexes every font file under `root`, in the order of their paths (which face of a family
 /// is found first must not depend on the order a directory happens to be listed in).
-auto IndexDirectory(FontCollectionPrivate& collection, const fs::path& root) -> size_t {
+auto IndexDirectory(FontCollectionPrivate& collection, const fs::path& root, bool system) -> size_t {
   std::error_code ec;
   if (!fs::is_directory(root, ec)) return 0;
   std::vector<std::string> paths;
@@ -744,7 +759,7 @@ auto IndexDirectory(FontCollectionPrivate& collection, const fs::path& root) -> 
   std::ranges::sort(paths);
   size_t added = 0;
   for (const std::string& path : paths) {
-    added += collection.indexFile(path);
+    added += collection.indexFile(path, system);
   }
   return added;
 }
@@ -761,13 +776,8 @@ auto EnvPath(const char* name) -> fs::path {
   return value ? fs::path(value) : fs::path();
 }
 
-} // namespace
-
-auto FontCollection::addFontDirectory(std::string_view directory) -> size_t {
-  return IndexDirectory(*pimpl, Utf8Path(directory));
-}
-
-auto FontCollection::addSystemFonts() -> size_t {
+/// Where the system keeps its fonts, and the user theirs.
+auto SystemFontDirs() -> std::vector<fs::path> {
   std::vector<fs::path> dirs;
 #if defined(_WIN32)
   const fs::path windir = EnvPath("WINDIR");
@@ -792,11 +802,32 @@ auto FontCollection::addSystemFonts() -> size_t {
     dirs.push_back(home / ".fonts");
   }
 #endif
-  size_t added = 0;
-  for (const fs::path& dir : dirs) {
-    added += IndexDirectory(*pimpl, dir);
+  return dirs;
+}
+
+} // namespace
+
+void FontCollectionPrivate::indexSystemFonts() {
+  if (!system_fonts_pending) return;
+  system_fonts_pending = false;
+  for (const fs::path& dir : SystemFontDirs()) {
+    IndexDirectory(*this, dir, true);
   }
-  return added;
+}
+
+auto FontCollection::addFontDirectory(std::string_view directory) -> size_t {
+  return IndexDirectory(*pimpl, Utf8Path(directory), false);
+}
+
+auto FontCollection::addSystemFonts() -> bool {
+  std::error_code ec;
+  const bool any = std::ranges::any_of(SystemFontDirs(), [&](const fs::path& dir) { return fs::is_directory(dir, ec); });
+  if (any && !pimpl->system_fonts_added) {
+    pimpl->system_fonts_added = true;
+    pimpl->system_fonts_pending = true;
+    clearCaches(); // what nothing was found for may be there now
+  }
+  return any;
 }
 
 void FontCollection::setFallbackFamilies(std::vector<std::string> families) {
@@ -814,6 +845,7 @@ auto FontCollection::hasFamily(std::string_view family) const -> bool {
 }
 
 auto FontCollection::getFamilyNames() const -> std::vector<std::string> {
+  pimpl->indexSystemFonts();
   std::vector<std::string> names;
   names.reserve(pimpl->families.size());
   for (const auto& [key, fam] : pimpl->families) {

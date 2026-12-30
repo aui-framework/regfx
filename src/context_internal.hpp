@@ -16,8 +16,6 @@ namespace regfx {
 
 class Image;
 
-constexpr uint8_t TRANSIENT_FRAME_SLOTS = 3;
-
 /// One pool of GPU textures for everything that is allocated per frame or per cache entry:
 /// canvas layers, filter intermediates, destination copies and clip masks. Keeping a single
 /// pool means one recycling policy and one memory budget instead of a separate idle list (and
@@ -211,6 +209,7 @@ public:
   Arc<Program> sdf_border;
   Arc<Program> sdf_texture;
   Arc<Program> image;
+  Arc<Program> image_plain;
   Arc<Program> shadow;
   Arc<Program> fx_blur;
   Arc<Program> fx_morph;
@@ -337,6 +336,7 @@ public:
   auto getProgramSdfBorder() const -> const Arc<Program>& { return sdf_border; }
   auto getProgramSdfTexture() const -> const Arc<Program>& { return sdf_texture; }
   auto getProgramImage() const -> const Arc<Program>& { return image; }
+  auto getProgramImagePlain() const -> const Arc<Program>& { return image_plain; }
   auto getProgramShadow() const -> const Arc<Program>& { return shadow; }
   auto getProgramFxBlur() const -> const Arc<Program>& { return fx_blur; }
   auto getProgramFxMorph() const -> const Arc<Program>& { return fx_morph; }
